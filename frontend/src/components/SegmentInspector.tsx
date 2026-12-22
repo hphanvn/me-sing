@@ -92,11 +92,11 @@ export function SegmentInspector({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div>
           <h3 className="text-sm font-semibold tracking-tight">
-            Phrase #{segment.idx + 1}
+            {t.phrase} #{segment.idx + 1}
           </h3>
           <p className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
             {formatTimePrecise(segment.start_sec)} – {formatTimePrecise(segment.end_sec)}
-            {segment.median_f0_hz ? ` · Phrase F0 ~${Math.round(segment.median_f0_hz)} Hz` : ""}
+            {segment.median_f0_hz ? ` · F0 ~${Math.round(segment.median_f0_hz)} Hz` : ""}
           </p>
         </div>
 
@@ -272,7 +272,7 @@ export function SegmentInspector({
                 className="vs-btn-secondary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
               >
                 <Plus className="w-3.5 h-3.5" />
-                Add Harmony / Duet Voice
+                {t.addDuetVoice}
               </button>
 
               <label className="flex items-center gap-3 text-xs min-w-[200px] flex-1 max-w-xs">

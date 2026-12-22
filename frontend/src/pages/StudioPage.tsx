@@ -1,5 +1,5 @@
 import { ArrowLeft, Headphones, Music2, Users } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import { api, subscribeToJob } from "../api/client";
 import { DuetTimeline } from "../components/DuetTimeline";
@@ -26,6 +26,7 @@ interface StudioPageProps {
 
 export function StudioPage({ t }: StudioPageProps) {
   const { projectId } = useParams<{ projectId: string }>();
+  const unsubJobRef = useRef<(() => void) | null>(null);
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [voices, setVoices] = useState<VoiceProfile[]>([]);
   const [mode, setMode] = useState<RenderMode>("solo");
@@ -69,9 +70,17 @@ export function StudioPage({ t }: StudioPageProps) {
     );
   }, [loadAll]);
 
+  useEffect(() => {
+    return () => {
+      unsubJobRef.current?.();
+      unsubJobRef.current = null;
+    };
+  }, []);
+
   const watchJob = (job: JobStatus) => {
+    unsubJobRef.current?.();
     setActiveJob(job);
-    subscribeToJob(
+    unsubJobRef.current = subscribeToJob(
       job.id,
       (evt) => {
         setActiveJob(evt);
@@ -344,7 +353,7 @@ export function StudioPage({ t }: StudioPageProps) {
             <span>
               {playbackSource === "mix" && activeRender
                 ? activeRender.label
-                : `${t.original} Track`}
+                : t.originalTrack}
             </span>
           </div>
           <audio key={activeAudioUrl} controls src={activeAudioUrl} className="flex-1 h-9 min-w-[220px]" />

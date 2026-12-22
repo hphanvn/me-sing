@@ -147,7 +147,7 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
           onClick={() => fileInputRef.current?.click()}
           className="vs-btn-primary px-6 py-2.5 text-sm"
         >
-          {uploading ? "Uploading..." : t.chooseFile}
+          {uploading ? t.uploading : t.chooseFile}
         </button>
 
         {/* Subtle divider + YouTube link import */}
@@ -205,7 +205,7 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
         <div className="flex items-center justify-between">
           <h2 className="text-base font-semibold tracking-tight">{t.projects}</h2>
           <span className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
-            {projects.length} songs
+            {projects.length} {t.songsCount}
           </span>
         </div>
 

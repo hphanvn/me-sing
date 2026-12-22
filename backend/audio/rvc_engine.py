@@ -225,6 +225,8 @@ def audio_runtime_capabilities() -> dict[str, object]:
         "detected_device": LocalGPUEngine.detect_device(),
         "separator_available": importlib.util.find_spec("audio_separator") is not None,
         "librosa_available": importlib.util.find_spec("librosa") is not None,
+        "pedalboard_available": importlib.util.find_spec("pedalboard") is not None,
+        "pyrubberband_available": importlib.util.find_spec("pyrubberband") is not None,
         "torch_available": importlib.util.find_spec("torch") is not None,
         "rvc_available": rvc_backend is not None,
         "rvc_backend": rvc_backend,

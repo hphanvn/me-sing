@@ -86,7 +86,7 @@ export function VoicesPage({ t }: VoicesPageProps) {
         <div className="flex items-center justify-between">
           <h1 className="text-xl font-semibold tracking-tight">{t.voices}</h1>
           <span className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
-            {voices.length} profiles
+            {voices.length} {t.profilesCount}
           </span>
         </div>
 
@@ -156,13 +156,13 @@ export function VoicesPage({ t }: VoicesPageProps) {
 
         <div className="space-y-1.5">
           <label htmlFor="voice-name" className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-            Profile Name
+            {t.profileName}
           </label>
           <input
             id="voice-name"
             type="text"
             required
-            placeholder="e.g., My Voice, Wife"
+            placeholder={t.profileNamePlaceholder}
             value={name}
             onChange={(e) => setName(e.target.value)}
             className="w-full vs-input px-3 py-2 text-sm"
@@ -172,7 +172,7 @@ export function VoicesPage({ t }: VoicesPageProps) {
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1.5">
             <label htmlFor="voice-type" className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-              Vocal Type
+              {t.vocalType}
             </label>
             <select
               id="voice-type"
@@ -180,16 +180,16 @@ export function VoicesPage({ t }: VoicesPageProps) {
               onChange={(e) => handleVocalTypeChange(e.target.value as VocalType)}
               className="w-full vs-input px-3 py-2 text-sm"
             >
-              <option value="male_low">Male Low</option>
-              <option value="male_high">Male High</option>
-              <option value="female_low">Female Low</option>
-              <option value="female_high">Female High</option>
+              <option value="male_low">{t.maleLow}</option>
+              <option value="male_high">{t.maleHigh}</option>
+              <option value="female_low">{t.femaleLow}</option>
+              <option value="female_high">{t.femaleHigh}</option>
             </select>
           </div>
 
           <div className="space-y-1.5">
             <label htmlFor="voice-f0" className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-              Baseline F0 (Hz)
+              {t.baselineF0}
             </label>
             <input
               id="voice-f0"
@@ -207,7 +207,7 @@ export function VoicesPage({ t }: VoicesPageProps) {
         {/* Badge Color */}
         <div className="space-y-1.5">
           <span className="text-xs font-medium block" style={{ color: "var(--ink-secondary)" }}>
-            Timeline Badge Color
+            {t.badgeColor}
           </span>
           <div className="flex items-center gap-2">
             {COLOR_SWATCHES.map((hex) => (
@@ -232,7 +232,8 @@ export function VoicesPage({ t }: VoicesPageProps) {
           <label className="block space-y-1">
             <span className="text-xs font-medium flex items-center gap-1.5" style={{ color: "var(--ink-secondary)" }}>
               <Upload className="w-3.5 h-3.5" />
-              RVC v2 Weights (.pth){health?.mock_ai ? " — optional in Mock mode" : ""}
+              {t.pthWeights}
+              {health?.mock_ai ? ` — ${t.optionalInMock}` : ""}
             </span>
             <input
               type="file"
@@ -244,7 +245,7 @@ export function VoicesPage({ t }: VoicesPageProps) {
 
           <label className="block space-y-1">
             <span className="text-xs font-medium block" style={{ color: "var(--ink-secondary)" }}>
-              FAISS Index (.index) — optional
+              {t.faissIndex}
             </span>
             <input
               type="file"
@@ -300,7 +301,7 @@ export function VoicesPage({ t }: VoicesPageProps) {
           disabled={submitting || !name.trim()}
           className="w-full vs-btn-primary py-2.5 px-4 text-sm"
         >
-          {submitting ? "Saving..." : t.addVoice}
+          {submitting ? t.saving : t.addVoice}
         </button>
       </form>
     </div>

@@ -50,13 +50,13 @@ export function SoloPanel({
       {/* 1. Voice Picker */}
       <section className="vs-card p-5 space-y-4">
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold tracking-tight">1. Choose Voice</h2>
+          <h2 className="text-sm font-semibold tracking-tight">{t.chooseVoiceStep}</h2>
           <Link
             to="/voices"
             className="text-xs font-medium hover:underline"
             style={{ color: "var(--accent)" }}
           >
-            Manage Voices
+            {t.manageVoices}
           </Link>
         </div>
 
@@ -107,11 +107,11 @@ export function SoloPanel({
       <section className="vs-card p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold tracking-tight">2. {t.pitchShift}</h2>
+            <h2 className="text-sm font-semibold tracking-tight">{t.pitchShiftStep}</h2>
             {selectedVoice && songMedianF0 && (
               <p className="text-xs mt-0.5 tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                Song ~{Math.round(songMedianF0)} Hz → {selectedVoice.name} ~
-                {Math.round(selectedVoice.baseline_f0_hz)} Hz (suggested{" "}
+                ~{Math.round(songMedianF0)} Hz → {selectedVoice.name} ~
+                {Math.round(selectedVoice.baseline_f0_hz)} Hz ({t.autoPitch}{" "}
                 {suggestedPitch > 0 ? `+${suggestedPitch}` : suggestedPitch} st)
               </p>
             )}
@@ -144,7 +144,7 @@ export function SoloPanel({
               {pitchShift > 0 ? `+${pitchShift}` : pitchShift}
             </span>
             <span className="text-xs ml-1.5" style={{ color: "var(--ink-muted)" }}>
-              semitones
+              {t.semitones}
             </span>
           </div>
 
@@ -187,14 +187,14 @@ export function SoloPanel({
             style={{ color: "var(--ink-muted)" }}
           >
             {showAdvanced ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-            Advanced RVC Controls
+            {t.advancedRvc}
           </button>
           {showAdvanced && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-3 pt-3 border-t" style={{ borderColor: "var(--border-hairline)" }}>
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
                   <label htmlFor="solo-protect" style={{ color: "var(--ink-secondary)" }}>
-                    Consonant Protect
+                    {t.consonantProtect}
                   </label>
                   <span className="tabular-nums font-medium">{protect.toFixed(2)}</span>
                 </div>
@@ -212,7 +212,7 @@ export function SoloPanel({
               <div className="space-y-1">
                 <div className="flex justify-between text-xs">
                   <label htmlFor="solo-rms" style={{ color: "var(--ink-secondary)" }}>
-                    Volume Envelope (RMS)
+                    {t.volumeEnvelope}
                   </label>
                   <span className="tabular-nums font-medium">{rmsMixRate.toFixed(2)}</span>
                 </div>
