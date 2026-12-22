@@ -13,8 +13,17 @@ from backend.audio.contracts import (
     suggest_pitch_shift,
 )
 from backend.audio.mixer import mix_and_export
-from backend.audio.rvc_engine import LocalGPUEngine, MockEngine, get_audio_engine
-from backend.audio.separator import run_stem_separation
+from backend.audio.rvc_engine import (
+    LocalGPUEngine,
+    MockEngine,
+    audio_runtime_capabilities,
+    get_audio_engine,
+)
+from backend.audio.separator import (
+    dereverb_with_audio_separator,
+    run_stem_separation,
+    separate_with_audio_separator,
+)
 from backend.audio.stitcher import render_duet_vocal, render_solo_vocal
 from backend.audio.youtube import (
     YouTubeDownloadResult,
@@ -33,6 +42,8 @@ __all__ = [
     "VoiceModelSpec",
     "YouTubeDownloadResult",
     "analyze_vocals",
+    "audio_runtime_capabilities",
+    "dereverb_with_audio_separator",
     "download_youtube_audio",
     "get_audio_engine",
     "load_audio_stereo_f32",
@@ -42,6 +53,7 @@ __all__ = [
     "render_solo_vocal",
     "run_stem_separation",
     "save_wav_f32",
+    "separate_with_audio_separator",
     "sha256_file",
     "suggest_pitch_shift",
     "validate_youtube_url",

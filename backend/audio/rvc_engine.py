@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import hashlib
+import importlib.util
 import logging
 from pathlib import Path
 
@@ -18,6 +19,10 @@ from backend.audio.contracts import (
     load_audio_stereo_f32,
     pad_or_trim_exact,
     save_wav_f32,
+)
+from backend.audio.separator import (
+    dereverb_with_audio_separator,
+    separate_with_audio_separator,
 )
 from backend.config import get_settings
 
@@ -132,15 +137,15 @@ class LocalGPUEngine(AudioPipelineEngine):
     """Hardware-accelerated local AI engine (CUDA -> MPS -> DirectML -> CPU)."""
 
     def __init__(self) -> None:
-        self.device = self._detect_device()
+        self.device = self.detect_device()
 
     @staticmethod
-    def _detect_device() -> str:
+    def detect_device() -> str:
         settings = get_settings()
         if settings.device != "auto":
             return settings.device
         try:
-            import torch  # type: ignore[import-not-found]
+            import torch
 
             if torch.cuda.is_available():
                 return "cuda"
@@ -148,6 +153,8 @@ class LocalGPUEngine(AudioPipelineEngine):
                 return "mps"
         except ImportError:
             pass
+        if importlib.util.find_spec("torch_directml") is not None:
+            return "directml"
         return "cpu"
 
     def separate_stems(
@@ -156,10 +163,14 @@ class LocalGPUEngine(AudioPipelineEngine):
         stems_dir: Path,
         sample_rate: int = STANDARD_SAMPLE_RATE,
     ) -> tuple[Path, Path]:
-        raise RuntimeError(
-            "LocalGPUEngine stem separation requires audio-separator (Milestone 2). "
-            "Set MOCK_AI=true in .env to run the offline mock pipeline."
-        )
+        try:
+            return separate_with_audio_separator(
+                source_path=source_path,
+                stems_dir=stems_dir,
+                sample_rate=sample_rate,
+            )
+        finally:
+            self.cleanup_vram()
 
     def dereverb(
         self,
@@ -167,10 +178,14 @@ class LocalGPUEngine(AudioPipelineEngine):
         vocals_dry_path: Path,
         sample_rate: int = STANDARD_SAMPLE_RATE,
     ) -> Path:
-        raise RuntimeError(
-            "LocalGPUEngine de-reverb requires audio-separator (Milestone 2). "
-            "Set MOCK_AI=true in .env to run the offline mock pipeline."
-        )
+        try:
+            return dereverb_with_audio_separator(
+                vocals_raw_path=vocals_raw_path,
+                vocals_dry_path=vocals_dry_path,
+                sample_rate=sample_rate,
+            )
+        finally:
+            self.cleanup_vram()
 
     def convert_vocal(
         self,
@@ -184,16 +199,35 @@ class LocalGPUEngine(AudioPipelineEngine):
         )
 
     def cleanup_vram(self) -> None:
-        # INVARIANT: Unload accelerator memory between separation and RVC stages
-        # so the full pipeline fits on 6-8GB VRAM GPUs.
+        # INVARIANT: Unload accelerator memory between separation, de-reverb, and RVC
+        # stages so the full pipeline fits on 6-8GB VRAM GPUs.
         gc.collect()
         try:
-            import torch  # type: ignore[import-not-found]
+            import torch
 
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            if (
+                getattr(torch.backends, "mps", None)
+                and torch.backends.mps.is_available()
+                and hasattr(torch.mps, "empty_cache")
+            ):
+                torch.mps.empty_cache()
         except ImportError:
             pass
+
+
+def audio_runtime_capabilities() -> dict[str, object]:
+    """Report installed local AI/DSP backends for health & diagnostics."""
+    settings = get_settings()
+    return {
+        "detected_device": LocalGPUEngine.detect_device(),
+        "separator_available": importlib.util.find_spec("audio_separator") is not None,
+        "librosa_available": importlib.util.find_spec("librosa") is not None,
+        "torch_available": importlib.util.find_spec("torch") is not None,
+        "separator_model": settings.separator_model,
+        "dereverb_model": settings.dereverb_model,
+    }
 
 
 def get_audio_engine() -> AudioPipelineEngine:

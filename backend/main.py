@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.api import jobs_router, projects_router, studio_router, voices_router
+from backend.audio import audio_runtime_capabilities
 from backend.config import get_settings
 from backend.db import init_db
 
@@ -28,7 +29,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 def create_app() -> FastAPI:
     app = FastAPI(
         title="VocalStudio",
-        version="0.1.0",
+        version="0.2.0",
         description="Personal Offline-First AI Solo & Duet Singing Studio",
         lifespan=lifespan,
     )
@@ -54,6 +55,7 @@ def create_app() -> FastAPI:
             "mock_ai": settings.mock_ai,
             "sample_rate": settings.sample_rate,
             "device": settings.device,
+            **audio_runtime_capabilities(),
         }
 
     # Serve compiled React PWA when present (single-command production launch)

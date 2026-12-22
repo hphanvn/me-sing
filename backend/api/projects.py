@@ -426,6 +426,41 @@ async def delete_project(project_id: str) -> None:
         shutil.rmtree(project_dir, ignore_errors=True)
 
 
+@router.post("/{project_id}/reanalyze", response_model=ProjectDetailOut)
+async def reanalyze_project(project_id: str) -> ProjectDetailOut:
+    """Re-run vocal F0 & phrase analysis on cached vocals_dry.wav without re-separating stems."""
+    row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    raw_dry = row.get("vocals_dry_path")
+    if not raw_dry or not Path(raw_dry).exists():
+        raise HTTPException(status_code=409, detail="Cached dry vocals are not available yet.")
+
+    sr = int(row["sample_rate"])
+    analysis = await asyncio.to_thread(analyze_vocals, Path(raw_dry), sr)
+    seg_dicts = [
+        {
+            "id": p.id,
+            "idx": p.idx,
+            "start_sec": p.start_sec,
+            "end_sec": p.end_sec,
+            "start_sample": p.start_sample,
+            "end_sample": p.end_sample,
+            "median_f0_hz": p.median_f0_hz,
+            "mode": "original",
+            "voices": [],
+            "stereo_spread": 0.25,
+        }
+        for p in analysis.phrases
+    ]
+    await replace_project_segments(project_id, seg_dicts)
+    await execute_write(
+        "UPDATE projects SET median_f0_hz = ? WHERE id = ?",
+        (analysis.median_f0_hz, project_id),
+    )
+    return await get_project(project_id)
+
+
 @router.get("/{project_id}/audio/{kind}")
 async def get_project_audio(project_id: str, kind: str) -> FileResponse:
     row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
