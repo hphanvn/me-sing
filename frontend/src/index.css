@@ -1,0 +1,157 @@
+@import "tailwindcss";
+
+:root {
+  /* Day Studio palette — warm alabaster + deep terracotta accent */
+  --canvas: #f6f4f0;
+  --card: #ffffff;
+  --surface-soft: #ece9e2;
+  --surface-hover: #e3dfd6;
+  --ink-primary: #191816;
+  --ink-secondary: #53504a;
+  --ink-muted: #6e6a62;
+  --accent: #c45829;
+  --accent-hover: #ad491e;
+  --accent-ink: #ffffff;
+  --border-hairline: rgba(25, 24, 22, 0.1);
+  --border-strong: rgba(25, 24, 22, 0.22);
+  --success: #2a7b5c;
+  --warning: #b26e12;
+  --danger: #c0392b;
+  --waveform-base: #c5bfb4;
+  --waveform-progress: #c45829;
+}
+
+.dark {
+  /* Dark Studio palette — 4-step warm charcoal elevation ladder, zero pure #000 */
+  --canvas: #141518;
+  --card: #1b1d22;
+  --surface-soft: #23262d;
+  --surface-hover: #2c303a;
+  --ink-primary: #f3f2ef;
+  --ink-secondary: #b5b2aa;
+  --ink-muted: #8b8880;
+  --accent: #e38b5b;
+  --accent-hover: #eb9a6f;
+  --accent-ink: #171310;
+  --border-hairline: rgba(243, 242, 239, 0.09);
+  --border-strong: rgba(243, 242, 239, 0.2);
+  --success: #53b88c;
+  --warning: #e5a94c;
+  --danger: #e46c62;
+  --waveform-base: #444854;
+  --waveform-progress: #e38b5b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--canvas);
+  color: var(--ink-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  caret-color: var(--accent);
+}
+
+::selection {
+  background-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--ink-primary);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.vs-card {
+  background-color: var(--card);
+  border: 1px solid var(--border-hairline);
+  border-radius: 14px;
+}
+
+.vs-well {
+  background-color: var(--surface-soft);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+}
+
+.vs-btn-primary {
+  background-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+  border-radius: 9999px;
+  transition: transform 100ms ease-out, background-color 150ms ease-out, opacity 150ms ease-out;
+}
+
+.vs-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.vs-btn-primary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.vs-btn-primary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.vs-btn-secondary {
+  background-color: var(--surface-soft);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-hairline);
+  border-radius: 9999px;
+  transition: transform 100ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out;
+}
+
+.vs-btn-secondary:hover:not(:disabled) {
+  background-color: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.vs-btn-secondary:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.vs-btn-secondary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.vs-input {
+  background-color: var(--surface-soft);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  transition: border-color 150ms ease-out;
+}
+
+.vs-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+input[type="range"] {
+  accent-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
