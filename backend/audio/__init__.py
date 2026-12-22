@@ -19,6 +19,7 @@ from backend.audio.rvc_engine import (
     audio_runtime_capabilities,
     get_audio_engine,
 )
+from backend.audio.rvc_runtime import RVCv2Runtime, detect_rvc_backend
 from backend.audio.separator import (
     dereverb_with_audio_separator,
     run_stem_separation,
@@ -37,6 +38,7 @@ __all__ = [
     "AudioPipelineEngine",
     "LocalGPUEngine",
     "MockEngine",
+    "RVCv2Runtime",
     "StemResult",
     "VocalAnalysisResult",
     "VoiceModelSpec",
@@ -44,6 +46,7 @@ __all__ = [
     "analyze_vocals",
     "audio_runtime_capabilities",
     "dereverb_with_audio_separator",
+    "detect_rvc_backend",
     "download_youtube_audio",
     "get_audio_engine",
     "load_audio_stereo_f32",

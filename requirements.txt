@@ -21,6 +21,7 @@ ruff>=0.7.0
 
 # Optional AI & Studio FX packages (install on GPU/production host):
 # audio-separator[gpu]  # or audio-separator[cpu] for Milestone 2 real stem separation
+# rvc-python            # or rvc-inferpy / RVC_CLI_CMD for Milestone 3 real RVC v2 + RMVPE
 # pedalboard>=0.9.16
 # pyrubberband>=0.4.0
 # torch

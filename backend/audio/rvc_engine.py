@@ -20,6 +20,7 @@ from backend.audio.contracts import (
     pad_or_trim_exact,
     save_wav_f32,
 )
+from backend.audio.rvc_runtime import RVCv2Runtime, detect_rvc_backend
 from backend.audio.separator import (
     dereverb_with_audio_separator,
     separate_with_audio_separator,
@@ -138,6 +139,7 @@ class LocalGPUEngine(AudioPipelineEngine):
 
     def __init__(self) -> None:
         self.device = self.detect_device()
+        self._rvc_runtime = RVCv2Runtime(device=self.device)
 
     @staticmethod
     def detect_device() -> str:
@@ -193,14 +195,12 @@ class LocalGPUEngine(AudioPipelineEngine):
         sample_rate: int,
         spec: VoiceModelSpec,
     ) -> np.ndarray:
-        raise RuntimeError(
-            "LocalGPUEngine RVC v2 inference is implemented in Milestone 3. "
-            "Set MOCK_AI=true in .env to run the offline mock pipeline."
-        )
+        return self._rvc_runtime.convert(vocal_mono, sample_rate, spec)
 
     def cleanup_vram(self) -> None:
         # INVARIANT: Unload accelerator memory between separation, de-reverb, and RVC
         # stages so the full pipeline fits on 6-8GB VRAM GPUs.
+        self._rvc_runtime.unload()
         gc.collect()
         try:
             import torch
@@ -220,11 +220,15 @@ class LocalGPUEngine(AudioPipelineEngine):
 def audio_runtime_capabilities() -> dict[str, object]:
     """Report installed local AI/DSP backends for health & diagnostics."""
     settings = get_settings()
+    rvc_backend = detect_rvc_backend()
     return {
         "detected_device": LocalGPUEngine.detect_device(),
         "separator_available": importlib.util.find_spec("audio_separator") is not None,
         "librosa_available": importlib.util.find_spec("librosa") is not None,
         "torch_available": importlib.util.find_spec("torch") is not None,
+        "rvc_available": rvc_backend is not None,
+        "rvc_backend": rvc_backend,
+        "rvc_f0_method": settings.rvc_f0_method,
         "separator_model": settings.separator_model,
         "dereverb_model": settings.dereverb_model,
     }

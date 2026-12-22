@@ -23,6 +23,8 @@ class Settings(BaseSettings):
     data_dir: Path = Path("data")
     separator_model: str = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
     dereverb_model: str = "UVR-DeEcho-DeReverb.pth"
+    rvc_f0_method: str = "rmvpe"
+    rvc_cli_cmd: str | None = None
     device: Literal["auto", "cuda", "mps", "directml", "cpu"] = "auto"
     solo_chunk_seconds: float = 60.0
 

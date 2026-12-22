@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
@@ -171,7 +173,9 @@ async def render_solo_vocal(
     if progress_cb:
         await progress_cb("converting", 0.25, "Converting full vocal track (Solo mode)...")
 
-    stereo, sr = load_audio_stereo_f32(vocals_dry_path, target_sr=STANDARD_SAMPLE_RATE)
+    stereo, sr = await asyncio.to_thread(
+        load_audio_stereo_f32, vocals_dry_path, STANDARD_SAMPLE_RATE
+    )
     total_samples = stereo.shape[0]
     mono = ensure_mono_f32(stereo)
     effective_spec = VoiceModelSpec(
@@ -184,16 +188,20 @@ async def render_solo_vocal(
         rms_mix_rate=voice_spec.rms_mix_rate,
     )
     settings = get_settings()
-    converted_mono = _convert_continuous_mono(
-        mono,
-        sr,
-        effective_spec,
-        engine,
-        chunk_seconds=settings.solo_chunk_seconds,
-    )
+    try:
+        converted_mono = await asyncio.to_thread(
+            _convert_continuous_mono,
+            mono,
+            sr,
+            effective_spec,
+            engine,
+            settings.solo_chunk_seconds,
+        )
+    finally:
+        await asyncio.to_thread(engine.cleanup_vram)
+
     converted_stereo = ensure_stereo_f32(pad_or_trim_exact(converted_mono, total_samples))
-    save_wav_f32(cached_path, converted_stereo, sr)
-    engine.cleanup_vram()
+    await asyncio.to_thread(save_wav_f32, cached_path, converted_stereo, sr)
 
     if progress_cb:
         await progress_cb("converting", 0.75, "Solo vocal conversion complete.")
@@ -224,6 +232,7 @@ def _convert_padded_segment(
             "pitch_shift": effective_pitch,
             "index_rate": round(spec.index_rate, 3),
             "protect": round(spec.protect, 3),
+            "rms_mix_rate": round(spec.rms_mix_rate, 3),
             "key_shift": key_shift,
         }
     )
@@ -271,40 +280,27 @@ async def render_duet_vocal(
     engine: AudioPipelineEngine,
     progress_cb: ProgressCallback | None = None,
 ) -> Path:
-    """Stitch duet phrases into an exact-length zero buffer with stereo blending."""
+    """Batch-convert duet phrases by voice_id, then stitch chronologically into exact-length buffer."""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    stereo_dry, sr = load_audio_stereo_f32(vocals_dry_path, target_sr=STANDARD_SAMPLE_RATE)
+    stereo_dry, sr = await asyncio.to_thread(
+        load_audio_stereo_f32, vocals_dry_path, STANDARD_SAMPLE_RATE
+    )
     total_samples = stereo_dry.shape[0]
     full_mono = ensure_mono_f32(stereo_dry)
 
-    # INVARIANT: Pre-allocate exact-length zero buffer and anchor each segment at
-    # [start_sample, end_sample]; never concatenate slices sequentially.
-    master_buffer = np.zeros((total_samples, 2), dtype=np.float32)
-    fade_samples = int((CROSSFADE_MS / 1000.0) * sr)
-
-    total_segs = max(1, len(segments))
-    for i, seg in enumerate(segments):
+    # Phase 1: Group conversions by voice_id so each RVC model loads once per render
+    # instead of thrashing 6-8GB VRAM on alternating A/B duet phrases.
+    tasks_by_voice: dict[str, list[tuple[int, int, int, int, VoiceModelSpec, float]]] = defaultdict(
+        list
+    )
+    total_tasks = 0
+    for seg_i, seg in enumerate(segments):
         s = max(0, min(total_samples, seg.start_sample))
         e = max(s, min(total_samples, seg.end_sample))
-        if e <= s or seg.mode == "mute":
+        if e <= s or seg.mode in ("mute", "original") or not seg.voices:
             continue
-
-        if progress_cb:
-            frac = 0.15 + 0.60 * ((i + 1) / float(total_segs))
-            await progress_cb(
-                "converting",
-                frac,
-                f"Rendering phrase {i + 1}/{total_segs} ({seg.mode})...",
-            )
-
-        if seg.mode == "original" or not seg.voices:
-            orig_slice = stereo_dry[s:e]
-            _blend_into_buffer(master_buffer, orig_slice, s, e, fade_samples)
-            continue
-
         active_voices = seg.voices[:1] if seg.mode == "single" else seg.voices
-        rendered_tracks: list[np.ndarray] = []
-        for assignment in active_voices:
+        for v_i, assignment in enumerate(active_voices):
             if assignment.voice_id not in voice_lookup:
                 continue
             pth_path, index_path, rms_mix_rate = voice_lookup[assignment.voice_id]
@@ -317,19 +313,64 @@ async def render_duet_vocal(
                 protect=assignment.protect,
                 rms_mix_rate=rms_mix_rate,
             )
-            converted = _convert_padded_segment(
-                project_id=project_id,
-                full_mono=full_mono,
-                start_sample=s,
-                end_sample=e,
-                sample_rate=sr,
-                spec=spec,
-                key_shift=key_shift,
-                cache_dir=cache_dir,
-                engine=engine,
+            tasks_by_voice[assignment.voice_id].append(
+                (seg_i, v_i, s, e, spec, assignment.gain_db)
             )
-            rendered_tracks.append(converted * _db_to_linear(assignment.gain_db))
+            total_tasks += 1
 
+    rendered_map: dict[tuple[int, int], np.ndarray] = {}
+    completed = 0
+    denom = max(1, total_tasks)
+    for voice_tasks in tasks_by_voice.values():
+        try:
+            for seg_i, v_i, s, e, spec, gain_db in voice_tasks:
+                completed += 1
+                if progress_cb:
+                    frac = 0.15 + 0.60 * (completed / float(denom))
+                    await progress_cb(
+                        "converting",
+                        frac,
+                        f"Converting vocal pass {completed}/{denom}...",
+                    )
+                converted = await asyncio.to_thread(
+                    _convert_padded_segment,
+                    project_id=project_id,
+                    full_mono=full_mono,
+                    start_sample=s,
+                    end_sample=e,
+                    sample_rate=sr,
+                    spec=spec,
+                    key_shift=key_shift,
+                    cache_dir=cache_dir,
+                    engine=engine,
+                )
+                rendered_map[(seg_i, v_i)] = converted * _db_to_linear(gain_db)
+        finally:
+            # INVARIANT: Release current voice weights & VRAM before switching to the next voice.
+            await asyncio.to_thread(engine.cleanup_vram)
+
+    # Phase 2: Pre-allocate exact-length zero buffer and stitch phrases chronologically.
+    # INVARIANT: Anchor every segment at [start_sample, end_sample]; never concatenate slices.
+    master_buffer = np.zeros((total_samples, 2), dtype=np.float32)
+    fade_samples = int((CROSSFADE_MS / 1000.0) * sr)
+
+    for seg_i, seg in enumerate(segments):
+        s = max(0, min(total_samples, seg.start_sample))
+        e = max(s, min(total_samples, seg.end_sample))
+        if e <= s or seg.mode == "mute":
+            continue
+
+        if seg.mode == "original" or not seg.voices:
+            orig_slice = stereo_dry[s:e]
+            _blend_into_buffer(master_buffer, orig_slice, s, e, fade_samples)
+            continue
+
+        active_voices = seg.voices[:1] if seg.mode == "single" else seg.voices
+        rendered_tracks = [
+            rendered_map[(seg_i, v_i)]
+            for v_i in range(len(active_voices))
+            if (seg_i, v_i) in rendered_map
+        ]
         if not rendered_tracks:
             continue
 
@@ -358,6 +399,7 @@ async def render_duet_vocal(
         }
     )
     out_path = cache_dir / f"duet_{duet_hash}.wav"
-    save_wav_f32(out_path, pad_or_trim_exact(master_buffer, total_samples), sr)
-    engine.cleanup_vram()
+    await asyncio.to_thread(
+        save_wav_f32, out_path, pad_or_trim_exact(master_buffer, total_samples), sr
+    )
     return out_path
