@@ -16,13 +16,20 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import butter, istft, resample_poly, sosfiltfilt, stft
 
-from backend.schemas import JobStage, ScaleMode
+from backend.schemas import JobStage, ScaleMode, VocalStyle
 from backend.services.pitch_correction import (
     HOP_SEC,
     F0BackendPref,
     PitchCorrectionResult,
     ShifterBackendPref,
     correct_vocal_pitch,
+)
+from backend.services.vocal_chain import (
+    _ensure_stereo,
+    _envelope_follower,
+    _lin_to_db,
+    _pad_or_trim,
+    apply_studio_vocal_chain,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,50 +64,29 @@ class KaraokePipelineResult:
     denoise_backend: str
     fx_backend: str
     pitch: PitchCorrectionResult
+    vocal_style: VocalStyle = "natural"
 
 
 def _db_to_lin(db: float) -> float:
     return float(10.0 ** (db / 20.0))
 
 
-def _lin_to_db(val: float) -> float:
-    return float(20.0 * math.log10(max(val, 1e-12)))
-
-
-def _ensure_stereo(audio: np.ndarray) -> np.ndarray:
-    arr = np.asarray(audio, dtype=np.float32)
-    if arr.ndim == 1:
-        arr = np.stack([arr, arr], axis=-1)
-    elif arr.shape[1] == 1:
-        arr = np.repeat(arr, 2, axis=1)
-    elif arr.shape[1] > 2:
-        arr = arr[:, :2]
-    return np.ascontiguousarray(arr, dtype=np.float32)
-
-
 def _resample_array(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
     if orig_sr == target_sr or audio.shape[0] == 0:
         return np.asarray(audio, dtype=np.float32)
-    gcd = math.gcd(orig_sr, target_sr)
-    return np.ascontiguousarray(
-        resample_poly(audio, target_sr // gcd, orig_sr // gcd, axis=0),
-        dtype=np.float32,
-    )
+    try:
+        import soxr
 
-
-def _pad_or_trim(audio: np.ndarray, target_len: int) -> np.ndarray:
-    n = audio.shape[0]
-    if n == target_len:
-        return np.ascontiguousarray(audio, dtype=np.float32)
-    if n > target_len:
-        return np.ascontiguousarray(audio[:target_len], dtype=np.float32)
-    pad_len = target_len - n
-    if audio.ndim == 1:
-        return np.ascontiguousarray(np.pad(audio, (0, pad_len), mode="constant"), dtype=np.float32)
-    return np.ascontiguousarray(
-        np.pad(audio, ((0, pad_len), (0, 0)), mode="constant"),
-        dtype=np.float32,
-    )
+        return np.ascontiguousarray(
+            soxr.resample(audio, orig_sr, target_sr, quality="VHQ"),
+            dtype=np.float32,
+        )
+    except (ImportError, RuntimeError, ValueError):
+        gcd = math.gcd(orig_sr, target_sr)
+        return np.ascontiguousarray(
+            resample_poly(audio, target_sr // gcd, orig_sr // gcd, axis=0),
+            dtype=np.float32,
+        )
 
 
 def load_beat_stereo_f32(beat_path: Path, sample_rate: int = 48000) -> tuple[np.ndarray, int]:
@@ -162,7 +148,7 @@ def load_and_align_vocal(
     return _pad_or_trim(mono, target_samples)
 
 
-def _try_deepfilternet(vocal: np.ndarray, sample_rate: int) -> np.ndarray | None:
+def _try_deepfilternet(vocal: np.ndarray, sample_rate: int, strength: float = 0.50) -> np.ndarray | None:
     try:
         import torch
         from df.enhance import enhance, init_df
@@ -176,7 +162,8 @@ def _try_deepfilternet(vocal: np.ndarray, sample_rate: int) -> np.ndarray | None
         df_sr = int(df_state.sr())
         work = _resample_array(vocal, sample_rate, df_sr) if sample_rate != df_sr else vocal
         tensor = torch.from_numpy(work).float().unsqueeze(0)
-        enhanced = enhance(model, df_state, tensor, atten_lim_db=12.0)
+        atten_db = 6.0 + 12.0 * strength
+        enhanced = enhance(model, df_state, tensor, atten_lim_db=atten_db)
         out = enhanced.squeeze(0).detach().cpu().numpy().astype(np.float32)
         if df_sr != sample_rate:
             out = _resample_array(out, df_sr, sample_rate)
@@ -190,17 +177,18 @@ def _try_deepfilternet(vocal: np.ndarray, sample_rate: int) -> np.ndarray | None
             torch.cuda.empty_cache()
 
 
-def _try_noisereduce(vocal: np.ndarray, sample_rate: int) -> np.ndarray | None:
+def _try_noisereduce(vocal: np.ndarray, sample_rate: int, strength: float = 0.50) -> np.ndarray | None:
     try:
         import noisereduce as nr
     except ImportError:
         return None
     try:
+        prop = 0.25 + 0.60 * strength
         cleaned = nr.reduce_noise(
             y=vocal,
             sr=sample_rate,
             stationary=False,
-            prop_decrease=0.55,
+            prop_decrease=prop,
             n_fft=2048,
             freq_mask_smooth_hz=500,
         )
@@ -210,15 +198,16 @@ def _try_noisereduce(vocal: np.ndarray, sample_rate: int) -> np.ndarray | None:
         return None
 
 
-def _gentle_spectral_gate(vocal: np.ndarray, sample_rate: int) -> np.ndarray:
-    """Gentle STFT soft-floor attenuation (max -9 dB), tapered off above 8 kHz to preserve vocal air."""
+def _gentle_spectral_gate(vocal: np.ndarray, sample_rate: int, strength: float = 0.50) -> np.ndarray:
+    """Gentle STFT soft-floor attenuation tapered off above 8 kHz to preserve vocal air."""
     if vocal.shape[0] < 2048:
         return vocal.copy()
+    floor_db = -(4.0 + 10.0 * strength)
     freqs, _times, zxx = stft(vocal, fs=sample_rate, nperseg=1024, noverlap=768)
     mag = np.abs(zxx)
     noise_floor = np.percentile(mag, 15, axis=1, keepdims=True) + 1e-8
     snr = mag / noise_floor
-    gain = np.clip((snr - 1.2) / 2.2, _db_to_lin(-9.0), 1.0)
+    gain = np.clip((snr - 1.2) / 2.2, _db_to_lin(floor_db), 1.0)
     # Taper gate strength above 8 kHz so natural breathiness/air stays open.
     air_weight = np.clip((freqs - 8000.0) / 4000.0, 0.0, 1.0)[:, None]
     gain = gain * (1.0 - air_weight) + 1.0 * air_weight
@@ -230,20 +219,22 @@ def cleanup_vocal_noise(
     vocal: np.ndarray,
     sample_rate: int,
     backend: DenoiseBackendPref = "auto",
+    strength: float = 0.50,
 ) -> tuple[np.ndarray, str]:
     """Run gentle noise cleanup while preserving upper-frequency vocal air."""
-    if vocal.shape[0] == 0 or float(np.max(np.abs(vocal))) < 1e-5:
+    clamped = max(0.0, min(1.0, float(strength)))
+    if clamped <= 0.01 or vocal.shape[0] == 0 or float(np.max(np.abs(vocal))) < 1e-5:
         return vocal.copy(), "bypass"
 
     if backend in ("auto", "deepfilternet"):
-        out = _try_deepfilternet(vocal, sample_rate)
+        out = _try_deepfilternet(vocal, sample_rate, strength=clamped)
         if out is not None:
             return out, "deepfilternet"
     if backend in ("auto", "noisereduce"):
-        out = _try_noisereduce(vocal, sample_rate)
+        out = _try_noisereduce(vocal, sample_rate, strength=clamped)
         if out is not None:
             return out, "noisereduce"
-    return _gentle_spectral_gate(vocal, sample_rate), "spectral_gate"
+    return _gentle_spectral_gate(vocal, sample_rate, strength=clamped), "spectral_gate"
 
 
 def attenuate_breaths(
@@ -330,236 +321,6 @@ def attenuate_breaths(
     smooth_gain = np.convolve(np.pad(gain_curve, ramp_len, mode="edge"), kernel, mode="valid")[:n_samples]
     smooth_gain = np.clip(smooth_gain, BREATH_GAIN, 1.0).astype(np.float32)
     return np.ascontiguousarray(vocal * smooth_gain, dtype=np.float32)
-
-
-def _biquad_sos(
-    btype: Literal["peak", "highshelf"],
-    freq_hz: float,
-    gain_db: float,
-    q: float,
-    sr: int,
-) -> np.ndarray:
-    """Audio EQ Cookbook RBJ biquad coefficients returned as a (1, 6) SOS array."""
-    a_amp = 10.0 ** (gain_db / 40.0)
-    w0 = 2.0 * math.pi * freq_hz / sr
-    cos_w = math.cos(w0)
-    sin_w = math.sin(w0)
-    alpha = sin_w / (2.0 * q)
-
-    if btype == "peak":
-        b0 = 1.0 + alpha * a_amp
-        b1 = -2.0 * cos_w
-        b2 = 1.0 - alpha * a_amp
-        a0 = 1.0 + alpha / a_amp
-        a1 = -2.0 * cos_w
-        a2 = 1.0 - alpha / a_amp
-    else:
-        two_sqrt_a_alpha = 2.0 * math.sqrt(a_amp) * alpha
-        b0 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w + two_sqrt_a_alpha)
-        b1 = -2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cos_w)
-        b2 = a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cos_w - two_sqrt_a_alpha)
-        a0 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w + two_sqrt_a_alpha
-        a1 = 2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cos_w)
-        a2 = (a_amp + 1.0) - (a_amp - 1.0) * cos_w - two_sqrt_a_alpha
-
-    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]], dtype=np.float64)
-
-
-def _envelope_follower(
-    signal: np.ndarray,
-    sample_rate: int,
-    attack_ms: float,
-    release_ms: float,
-    mode: Literal["rms", "peak"] = "rms",
-) -> np.ndarray:
-    """Fast decimated (5 ms block) attack/release envelope follower upsampled smoothly."""
-    n = signal.shape[0]
-    if n == 0:
-        return signal
-    block = max(1, round(0.005 * sample_rate))
-    n_blocks = max(1, math.ceil(n / block))
-    pad = np.pad(np.abs(signal), (0, n_blocks * block - n), mode="constant").reshape(n_blocks, block)
-    if mode == "peak":
-        peaks = np.max(pad, axis=1)
-    else:
-        peaks = np.sqrt(np.mean(pad * pad, axis=1) + 1e-12)
-
-    dt = block / float(sample_rate)
-    atk_c = math.exp(-dt / max(attack_ms / 1000.0, 1e-4))
-    rel_c = math.exp(-dt / max(release_ms / 1000.0, 1e-4))
-    env_b = np.zeros(n_blocks, dtype=np.float32)
-    cur = 0.0
-    for i in range(n_blocks):
-        x = float(peaks[i])
-        coeff = atk_c if x > cur else rel_c
-        cur = coeff * cur + (1.0 - coeff) * x
-        env_b[i] = cur
-
-    centers = (np.arange(n_blocks) + 0.5) * block
-    return np.interp(np.arange(n), centers, env_b).astype(np.float32)
-
-
-def _apply_deesser(mono: np.ndarray, sample_rate: int) -> np.ndarray:
-    """Zero-phase split-band dynamic de-esser attenuating harsh sibilance in 5.5-8.0 kHz."""
-    if mono.shape[0] < 128 or sample_rate < 18000:
-        return mono
-    sos_sib = butter(2, [5500.0, min(8000.0, sample_rate * 0.45)], btype="bandpass", fs=sample_rate, output="sos")
-    sib_band = sosfiltfilt(sos_sib, mono).astype(np.float32)
-    rest = mono - sib_band
-
-    sib_env = _envelope_follower(sib_band, sample_rate, attack_ms=2.0, release_ms=35.0)
-    full_env = _envelope_follower(mono, sample_rate, attack_ms=10.0, release_ms=100.0) + 1e-6
-    ratio = sib_env / full_env
-    # Trigger reduction when sibilant band energy exceeds 22% of broadband envelope, capped at -6 dB.
-    excess = np.clip((ratio - 0.22) / 0.55, 0.0, 1.0)
-    gain_db = -6.0 * excess
-    gain = np.power(10.0, gain_db / 20.0).astype(np.float32)
-    return np.ascontiguousarray(rest + sib_band * gain, dtype=np.float32)
-
-
-def _compress_mono(
-    mono: np.ndarray,
-    sample_rate: int,
-    threshold_db: float,
-    ratio: float,
-    attack_ms: float,
-    release_ms: float,
-) -> np.ndarray:
-    env = _envelope_follower(mono, sample_rate, attack_ms=attack_ms, release_ms=release_ms)
-    env_db = 20.0 * np.log10(np.maximum(env, 1e-7))
-    over = np.maximum(env_db - threshold_db, 0.0)
-    reduction_db = over * (1.0 - 1.0 / ratio)
-    gain = np.power(10.0, -reduction_db / 20.0).astype(np.float32)
-    return np.ascontiguousarray(mono * gain, dtype=np.float32)
-
-
-def _reverb_wet_mix(reverb_amount: float) -> float:
-    """Map UI reverb_amount [0..1] to subtle send wet level (0 at 0; 10%-18% across main range)."""
-    amt = max(0.0, min(1.0, float(reverb_amount)))
-    if amt <= 0.001:
-        return 0.0
-    if amt < 0.15:
-        return 0.10 * (amt / 0.15)
-    return 0.10 + 0.08 * ((amt - 0.15) / 0.85)
-
-
-def _diffused_plate_reverb_fallback(
-    mono: np.ndarray,
-    sample_rate: int,
-    room_size: float = 0.45,
-    damping: float = 0.6,
-) -> np.ndarray:
-    """Generate clean stereo diffused plate/room reverb send signal."""
-    n = mono.shape[0]
-    wet = np.zeros((n, 2), dtype=np.float32)
-    if n < 128:
-        return wet
-    taps = [
-        (23.0, 29.0, 0.44),
-        (41.0, 47.0, 0.34),
-        (67.0, 73.0, 0.26),
-        (97.0, 109.0, 0.20),
-        (139.0, 151.0, 0.14),
-        (181.0, 197.0, 0.10),
-    ]
-    scale = 0.65 + room_size * 0.8
-    for l_ms, r_ms, decay in taps:
-        dl = round(l_ms * scale * sample_rate / 1000.0)
-        dr = round(r_ms * scale * sample_rate / 1000.0)
-        if 0 < dl < n:
-            wet[dl:, 0] += mono[: n - dl] * decay
-        if 0 < dr < n:
-            wet[dr:, 1] += mono[: n - dr] * decay
-    # Apply damping low-pass so tail feels warm rather than metallic
-    damp_hz = max(2500.0, 9500.0 * (1.0 - damping * 0.55))
-    sos_damp = butter(2, damp_hz, btype="lowpass", fs=sample_rate, output="sos")
-    return sosfiltfilt(sos_damp, wet, axis=0).astype(np.float32)
-
-
-def _compute_adaptive_thresholds(mono: np.ndarray) -> tuple[float, float]:
-    active = np.abs(mono)[np.abs(mono) > 1e-4]
-    if active.size == 0:
-        return -18.0, -24.0
-    p85_db = _lin_to_db(float(np.percentile(active, 85)))
-    # Fast peak control catches upper transients; smooth leveler rides ~6 dB lower.
-    return max(-36.0, min(-6.0, p85_db - 4.0)), max(-42.0, min(-12.0, p85_db - 10.0))
-
-
-def apply_studio_vocal_chain(
-    vocal_mono: np.ndarray,
-    sample_rate: int,
-    reverb_amount: float = 0.25,
-) -> tuple[np.ndarray, str]:
-    """Run Stage C vocal processing chain returning (stereo_f32, fx_backend_name)."""
-    mono = np.ascontiguousarray(vocal_mono, dtype=np.float32)
-    n = mono.shape[0]
-    wet_mix = _reverb_wet_mix(reverb_amount)
-    t1_db, t2_db = _compute_adaptive_thresholds(mono)
-
-    try:
-        from pedalboard import (
-            Compressor,
-            HighpassFilter,
-            HighShelfFilter,
-            PeakFilter,
-            Pedalboard,
-            Reverb,
-        )
-
-        pre_eq = Pedalboard(
-            [
-                HighpassFilter(cutoff_frequency_hz=90.0),
-                PeakFilter(cutoff_frequency_hz=300.0, gain_db=-2.0, q=1.0),
-                PeakFilter(cutoff_frequency_hz=3500.0, gain_db=1.5, q=0.8),
-                HighShelfFilter(cutoff_frequency_hz=10000.0, gain_db=1.5, q=0.707),
-            ]
-        )
-        eq_mono = _pad_or_trim(pre_eq(mono[None, :], sample_rate).reshape(-1), n)
-        deessed = _apply_deesser(eq_mono, sample_rate)
-        comp_chain = Pedalboard(
-            [
-                Compressor(threshold_db=t1_db, ratio=3.0, attack_ms=5.0, release_ms=60.0),
-                Compressor(threshold_db=t2_db, ratio=2.0, attack_ms=20.0, release_ms=180.0),
-            ]
-        )
-        dry_stereo = _ensure_stereo(comp_chain(deessed[None, :], sample_rate).T)
-        dry_stereo = _pad_or_trim(dry_stereo, n)
-
-        if wet_mix > 0.0:
-            send_board = Pedalboard(
-                [
-                    HighpassFilter(cutoff_frequency_hz=300.0),
-                    Reverb(room_size=0.45, damping=0.6, wet_level=1.0, dry_level=0.0, width=1.0),
-                ]
-            )
-            wet_sig = send_board(np.ascontiguousarray(dry_stereo.T, dtype=np.float32), sample_rate).T
-            wet_stereo = _pad_or_trim(_ensure_stereo(wet_sig), n)
-            out = (dry_stereo + wet_stereo * wet_mix).astype(np.float32)
-        else:
-            out = dry_stereo
-        return out, "pedalboard"
-    except ImportError:
-        pass
-
-    # Pure SciPy/NumPy DSP equivalent when GPLv3 pedalboard is not installed.
-    # sosfiltfilt applies forward+backward (squares magnitude), so halve dB gains to match spec.
-    x = mono.copy()
-    if n > 64:
-        x = sosfiltfilt(butter(1, 90.0, btype="highpass", fs=sample_rate, output="sos"), x).astype(np.float32)
-        x = sosfiltfilt(_biquad_sos("peak", 300.0, -1.0, 1.0, sample_rate), x).astype(np.float32)
-        x = sosfiltfilt(_biquad_sos("peak", 3500.0, 0.75, 0.8, sample_rate), x).astype(np.float32)
-        x = sosfiltfilt(_biquad_sos("highshelf", 10000.0, 0.75, 0.707, sample_rate), x).astype(np.float32)
-    x = _apply_deesser(x, sample_rate)
-    x = _compress_mono(x, sample_rate, threshold_db=t1_db, ratio=3.0, attack_ms=5.0, release_ms=60.0)
-    x = _compress_mono(x, sample_rate, threshold_db=t2_db, ratio=2.0, attack_ms=20.0, release_ms=180.0)
-    dry_stereo = _ensure_stereo(x)
-
-    if wet_mix > 0.0 and n > 128:
-        sos_wet_hp = butter(2, 300.0, btype="highpass", fs=sample_rate, output="sos")
-        wet_in = sosfiltfilt(sos_wet_hp, x).astype(np.float32)
-        wet_stereo = _diffused_plate_reverb_fallback(wet_in, sample_rate, room_size=0.45, damping=0.6)
-        return (dry_stereo + wet_stereo * wet_mix).astype(np.float32), "scipy_dsp"
-    return dry_stereo, "scipy_dsp"
 
 
 def apply_dynamic_mid_ducking(
@@ -693,11 +454,20 @@ def master_normalize_and_limit(
         work = _apply_true_peak_limiter((work * _db_to_lin(makeup)).astype(np.float32), sample_rate)
         after_lufs = _measure_lufs(work, sample_rate)
 
-    # Verify 4x oversampled true peak <= -1.0 dBTP to guard against inter-sample clipping.
+    # Verify 4x oversampled true peak <= -1.0 dBTP in chunked 5s blocks to keep RAM bounded.
     peak_lin = float(np.max(np.abs(work))) if work.size else 0.0
     if work.shape[0] >= 32:
-        oversampled = resample_poly(work, 4, 1, axis=0)
-        true_peak = float(np.max(np.abs(oversampled)))
+        chunk_n = max(1024, sample_rate * 5)
+        overlap = 128
+        true_peak = peak_lin
+        for start in range(0, work.shape[0], chunk_n):
+            seg_s = max(0, start - overlap)
+            seg_e = min(work.shape[0], start + chunk_n + overlap)
+            oversampled = resample_poly(work[seg_s:seg_e], 4, 1, axis=0)
+            trim_s = (start - seg_s) * 4
+            trim_e = trim_s + min(chunk_n, work.shape[0] - start) * 4
+            block_peak = float(np.max(np.abs(oversampled[trim_s:trim_e])))
+            true_peak = max(true_peak, block_peak)
     else:
         true_peak = peak_lin
     if true_peak > TRUE_PEAK_CEILING:
@@ -753,6 +523,7 @@ def run_karaoke_enhancement_pipeline(
     correction_strength: float = 0.70,
     reverb_amount: float = 0.25,
     vocal_gain_db: float = 0.0,
+    vocal_style: VocalStyle = "natural",
     deadband_cents: float = 18.0,
     max_shift_cents: float = 180.0,
     target_lufs: float = -14.0,
@@ -760,6 +531,7 @@ def run_karaoke_enhancement_pipeline(
     shifter_backend: ShifterBackendPref = "rubberband",
     f0_backend: F0BackendPref = "auto",
     denoise_backend: DenoiseBackendPref = "auto",
+    background_cleanup_strength: float = 0.50,
     progress_cb: ProgressHook | None = None,
 ) -> KaraokePipelineResult:
     """Execute complete offline Stage A -> B -> C pipeline and export final_mix.mp3 & raw_mix.mp3."""
@@ -777,7 +549,12 @@ def run_karaoke_enhancement_pipeline(
         latency_offset_ms=latency_offset_ms,
         sample_rate=sr,
     )
-    cleaned, denoise_used = cleanup_vocal_noise(aligned_raw, sr, backend=denoise_backend)
+    cleaned, denoise_used = cleanup_vocal_noise(
+        aligned_raw,
+        sr,
+        backend=denoise_backend,
+        strength=background_cleanup_strength,
+    )
 
     report("pitch_correction", 0.35, "Tracking notes and applying transparent pitch correction...")
     pitch_res = correct_vocal_pitch(
@@ -801,7 +578,12 @@ def run_karaoke_enhancement_pipeline(
     )
 
     report("studio_mix", 0.72, "Applying studio EQ, de-esser, compression, reverb, and mix glue...")
-    fx_vocal, fx_used = apply_studio_vocal_chain(breath_controlled, sr, reverb_amount=reverb_amount)
+    fx_vocal, fx_used = apply_studio_vocal_chain(
+        breath_controlled,
+        sr,
+        reverb_amount=reverb_amount,
+        vocal_style=vocal_style,
+    )
     ducked_beat = apply_dynamic_mid_ducking(beat_stereo, breath_controlled, sr)
     total_vocal_gain_db = auto_match_vocal_gain(fx_vocal, ducked_beat, sr, user_gain_db=vocal_gain_db)
     auto_only_db = round(total_vocal_gain_db - max(-6.0, min(6.0, vocal_gain_db)), 2)
@@ -841,4 +623,5 @@ def run_karaoke_enhancement_pipeline(
         denoise_backend=denoise_used,
         fx_backend=fx_used,
         pitch=pitch_res,
+        vocal_style=vocal_style,
     )

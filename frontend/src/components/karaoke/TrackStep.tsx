@@ -1,4 +1,4 @@
-import { ArrowRight, Link2, Loader2, Music, UploadCloud } from "lucide-react";
+import { ArrowRight, ChevronDown, Link2, Loader2, UploadCloud } from "lucide-react";
 import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { KaraokeTrackInfo, ScaleMode } from "../../types";
@@ -27,6 +27,7 @@ export function TrackStep({
   const [youtubeUrl, setYoutubeUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [showOverride, setShowOverride] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const handleYoutubeSubmit = async (e: React.FormEvent) => {
@@ -40,7 +41,7 @@ export function TrackStep({
       onTrackReady(prepared);
       setYoutubeUrl("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to prepare YouTube track");
+      setError(err instanceof Error ? err.message : "Failed to prepare YouTube track.");
     } finally {
       setBusy(false);
     }
@@ -53,18 +54,22 @@ export function TrackStep({
       const prepared = await api.prepareKaraokeTrack({ file });
       onTrackReady(prepared);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to analyze backing track");
+      setError(err instanceof Error ? err.message : "Failed to analyze backing track.");
     } finally {
       setBusy(false);
     }
   };
 
+  const isOverridden =
+    track !== null &&
+    (keyOverride !== track.detected_key || scaleOverride !== track.detected_scale);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <section
         onDragOver={(e) => {
           e.preventDefault();
-          setDragOver(true);
+          if (!busy) setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
         onDrop={(e) => {
@@ -73,29 +78,24 @@ export function TrackStep({
           const f = e.dataTransfer.files?.[0];
           if (f && !busy) void handleFile(f);
         }}
-        className="vs-card p-6 sm:p-8 space-y-5 transition-colors"
+        className="vs-card p-6 sm:p-10 space-y-6 transition-colors"
         style={{
           borderStyle: "dashed",
           borderColor: dragOver ? "var(--accent)" : "var(--border-strong)",
+          backgroundColor: dragOver ? "var(--accent-soft)" : "var(--card)",
         }}
       >
-        <div className="max-w-xl mx-auto space-y-2 text-center">
-          <div
-            className="w-11 h-11 rounded-full mx-auto flex items-center justify-center"
-            style={{ backgroundColor: "var(--surface-soft)", color: "var(--accent)" }}
-          >
-            {busy ? <Loader2 className="w-5 h-5 animate-spin" /> : <Music className="w-5 h-5" />}
-          </div>
-          <h2 className="text-lg font-semibold tracking-tight">{t.karaokeStepTrack}</h2>
+        <div className="max-w-xl mx-auto space-y-1.5 text-center">
+          <h2 className="text-lg sm:text-xl font-semibold">{t.karaokeStepTrack}</h2>
           <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
-            {t.karaokeSubtitle}
+            {t.uploadBeat}
           </p>
         </div>
 
         <form onSubmit={handleYoutubeSubmit} className="max-w-xl mx-auto flex flex-col sm:flex-row gap-2.5">
           <div className="relative flex-1">
             <Link2
-              className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+              className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none"
               style={{ color: "var(--ink-muted)" }}
             />
             <input
@@ -105,23 +105,20 @@ export function TrackStep({
               placeholder={t.youtubePlaceholder}
               disabled={busy}
               aria-label="YouTube karaoke URL"
-              className="vs-input w-full pl-9 pr-3 py-2.5 text-sm"
+              className="vs-input w-full pl-10 pr-3.5 py-2.5 text-sm"
             />
           </div>
           <button
             type="submit"
             disabled={busy || !youtubeUrl.trim()}
-            className="vs-btn-primary px-5 py-2.5 text-sm inline-flex items-center justify-center gap-2 shrink-0"
+            className="vs-btn-primary px-5 py-2.5 text-sm inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
           >
-            {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : null}
+            {busy && <Loader2 className="w-4 h-4 animate-spin" />}
             {busy ? t.preparingTrack : t.prepareTrack}
           </button>
         </form>
 
-        <div className="flex flex-col items-center gap-2 pt-1">
-          <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
-            {t.uploadBeat}
-          </span>
+        <div className="flex items-center justify-center">
           <input
             ref={fileInputRef}
             type="file"
@@ -137,7 +134,7 @@ export function TrackStep({
             type="button"
             disabled={busy}
             onClick={() => fileInputRef.current?.click()}
-            className="vs-btn-secondary px-4 py-2 text-xs font-medium inline-flex items-center gap-2"
+            className="vs-btn-secondary px-4 py-2 text-xs font-medium inline-flex items-center gap-2 cursor-pointer"
           >
             <UploadCloud className="w-3.5 h-3.5" />
             {t.chooseFile}
@@ -156,89 +153,120 @@ export function TrackStep({
       </section>
 
       {track && (
-        <section className="vs-card p-6 space-y-5">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <section className="vs-card p-6 sm:p-7 space-y-5">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-0.5 min-w-0">
               <p className="text-xs font-medium" style={{ color: "var(--ink-muted)" }}>
-                {t.detectedAnalysis}
+                {t.readyToSingLabel}
               </p>
-              <h3 className="text-base font-semibold tracking-tight truncate">{track.title}</h3>
+              <h3 className="text-lg font-semibold truncate">{track.title}</h3>
             </div>
             <button
               type="button"
               onClick={onNext}
-              className="vs-btn-primary px-5 py-2 text-sm inline-flex items-center justify-center gap-2 shrink-0"
+              className="vs-btn-primary px-6 py-2.5 text-sm inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
             >
-              {t.karaokeStepRecord}
+              {t.recordBtn}
               <ArrowRight className="w-4 h-4" />
             </button>
           </div>
 
-          <div
+          <dl
             className="grid grid-cols-2 sm:grid-cols-4 gap-4 py-4 border-y"
             style={{ borderColor: "var(--border-hairline)" }}
           >
             <div>
-              <span className="block text-xs" style={{ color: "var(--ink-muted)" }}>
-                {t.keyLabel} / {t.scaleLabel}
-              </span>
-              <span className="text-sm font-semibold tabular-nums">
-                {track.detected_key} {track.detected_scale}
-              </span>
+              <dt className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                {t.keyLabel} &amp; {t.scaleLabel}
+              </dt>
+              <dd className="text-sm font-mono font-semibold tabular-nums mt-0.5">
+                {keyOverride} {scaleOverride}
+              </dd>
             </div>
             <div>
-              <span className="block text-xs" style={{ color: "var(--ink-muted)" }}>
+              <dt className="text-xs" style={{ color: "var(--ink-muted)" }}>
                 {t.bpmLabel}
-              </span>
-              <span className="text-sm font-semibold tabular-nums">{track.bpm.toFixed(1)}</span>
+              </dt>
+              <dd className="text-sm font-mono font-semibold tabular-nums mt-0.5">
+                {track.bpm.toFixed(1)}
+              </dd>
             </div>
             <div>
-              <span className="block text-xs" style={{ color: "var(--ink-muted)" }}>
+              <dt className="text-xs" style={{ color: "var(--ink-muted)" }}>
                 {t.tuningLabel}
-              </span>
-              <span className="text-sm font-semibold tabular-nums">
+              </dt>
+              <dd className="text-sm font-mono font-semibold tabular-nums mt-0.5">
                 {track.tuning_offset_cents >= 0 ? "+" : ""}
-                {track.tuning_offset_cents.toFixed(1)} ¢
-              </span>
+                {track.tuning_offset_cents.toFixed(1)}¢
+              </dd>
             </div>
             <div>
-              <span className="block text-xs" style={{ color: "var(--ink-muted)" }}>
-                Duration
-              </span>
-              <span className="text-sm font-semibold tabular-nums">{formatTime(track.duration_sec)}</span>
+              <dt className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                {t.durationLabel}
+              </dt>
+              <dd className="text-sm font-mono font-semibold tabular-nums mt-0.5">
+                {formatTime(track.duration_sec)}
+              </dd>
             </div>
-          </div>
+          </dl>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <label className="space-y-1.5 block">
-              <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-                {t.keyLabel} Override
-              </span>
-              <select
-                value={keyOverride}
-                onChange={(e) => onOverrideChange(e.target.value, scaleOverride)}
-                className="vs-input w-full px-3 py-2 text-sm"
-              >
-                {KEY_OPTIONS.map((k) => (
-                  <option key={k} value={k}>
-                    {k}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="space-y-1.5 block">
-              <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-                {t.scaleLabel} Override
-              </span>
-              <select
-                value={scaleOverride}
-                onChange={(e) => onOverrideChange(keyOverride, e.target.value as ScaleMode)}
-                className="vs-input w-full px-3 py-2 text-sm"
-              >
-                <option value="major">Major</option>
-                <option value="minor">Minor</option>
-              </select>
-            </label>
+          <div>
+            <button
+              type="button"
+              aria-expanded={showOverride}
+              aria-controls="track-key-override-panel"
+              onClick={() => setShowOverride((cur) => !cur)}
+              className="vs-press inline-flex items-center gap-2 text-xs font-medium cursor-pointer"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <ChevronDown
+                className="w-4 h-4 transition-transform duration-200"
+                style={{ transform: showOverride ? "rotate(180deg)" : "rotate(0deg)" }}
+              />
+              <span>{t.overrideKeyScaleToggle}</span>
+              {!showOverride && isOverridden && (
+                <span
+                  className="text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded"
+                  style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  {keyOverride} {scaleOverride}
+                </span>
+              )}
+            </button>
+
+            {showOverride && (
+              <div id="track-key-override-panel" className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4">
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                    {t.keyLabel}
+                  </span>
+                  <select
+                    value={keyOverride}
+                    onChange={(e) => onOverrideChange(e.target.value, scaleOverride)}
+                    className="vs-input w-full px-3 py-2 text-sm"
+                  >
+                    {KEY_OPTIONS.map((k) => (
+                      <option key={k} value={k}>
+                        {k}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1.5 block">
+                  <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                    {t.scaleLabel}
+                  </span>
+                  <select
+                    value={scaleOverride}
+                    onChange={(e) => onOverrideChange(keyOverride, e.target.value as ScaleMode)}
+                    className="vs-input w-full px-3 py-2 text-sm"
+                  >
+                    <option value="major">Major</option>
+                    <option value="minor">Minor</option>
+                  </select>
+                </label>
+              </div>
+            )}
           </div>
         </section>
       )}

@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 from backend.services import (
     KARAOKE_SAMPLE_RATE,
+    VOCAL_STYLE_PROFILES,
     analyze_backing_track,
+    apply_ducked_stereo_delay,
     apply_dynamic_mid_ducking,
+    apply_dynamic_mud_control,
+    apply_fdn_plate_reverb,
+    apply_parallel_harmonic_warmth,
+    apply_phrase_vocal_rider,
     apply_studio_vocal_chain,
     attenuate_breaths,
     build_scale_pitch_classes,
@@ -348,3 +357,204 @@ def test_full_pipeline_produces_final_and_raw_mp3(tmp_path: Path) -> None:
     assert res.raw_mix_path.is_file() and res.raw_mix_path.stat().st_size > 10000
     assert res.pitch.notes_corrected >= 1
     assert res.true_peak_dbfs <= -0.95
+
+
+def test_swiftf0_multinote_pitchmap_and_sibilant_bypass() -> None:
+    sr = KARAOKE_SAMPLE_RATE
+    rng = np.random.default_rng(123)
+    sil = np.zeros(int(0.15 * sr), dtype=np.float32)
+    # Two distinct detuned notes separated by an unvoiced high-pass sibilant:
+    # Note 1: A3 -60c (~212.5 Hz -> shifts UP toward A3 220.0 Hz; G#3 not in A minor)
+    # Note 2: C4 -60c = B3 +40c (~252.7 Hz -> shifts DOWN toward B3 246.94 Hz, nearest scale degree in A minor)
+    n1 = _synth_vibrato_note(220.0 * (2.0 ** (-60.0 / 1200.0)), 0.75, sr=sr, vibrato_cents=12.0)
+    sib = np.diff(rng.standard_normal(int(0.18 * sr)).astype(np.float32) * 0.11, prepend=0.0).astype(np.float32)
+    n2 = _synth_vibrato_note(261.63 * (2.0 ** (-60.0 / 1200.0)), 0.75, sr=sr, vibrato_cents=12.0)
+    vocal = np.concatenate([sil, n1, sil, sib, sil, n2, sil])
+
+    res = correct_vocal_pitch(
+        vocal,
+        sample_rate=sr,
+        key="A",
+        scale="minor",
+        tuning_offset_cents=0.0,
+        correction_strength=0.70,
+        shifter_backend="rubberband",
+        f0_backend="swiftf0",
+    )
+    assert res.f0_backend == "swiftf0"
+    assert res.shifter_backend == "rubberband_r3"
+    assert res.notes_corrected >= 2
+    assert res.audio.shape == vocal.shape
+
+    # Unvoiced sibilant between the two shifted notes MUST stay bit-exact untouched.
+    sib_s = int(1.05 * sr)
+    sib_e = int(1.23 * sr)
+    assert np.allclose(res.audio[sib_s:sib_e], vocal[sib_s:sib_e], atol=1e-6)
+
+    def dom_hz(chunk: np.ndarray, lo: float, hi: float) -> float:
+        freqs = np.fft.rfftfreq(chunk.shape[0], d=1.0 / sr)
+        mag = np.abs(np.fft.rfft(chunk * np.hanning(chunk.shape[0])))
+        mask = (freqs >= lo) & (freqs <= hi)
+        return float(freqs[mask][int(np.argmax(mag[mask]))])
+
+    n1_before = dom_hz(vocal[int(0.25 * sr) : int(0.80 * sr)], 180.0, 240.0)
+    n1_after = dom_hz(res.audio[int(0.25 * sr) : int(0.80 * sr)], 180.0, 240.0)
+    n2_before = dom_hz(vocal[int(1.48 * sr) : int(2.03 * sr)], 230.0, 280.0)
+    n2_after = dom_hz(res.audio[int(1.48 * sr) : int(2.03 * sr)], 230.0, 280.0)
+    assert abs(n1_after - 220.0) < abs(n1_before - 220.0)
+    assert abs(n2_after - 246.94) < abs(n2_before - 246.94)
+    assert n1_after > n1_before and n2_after < n2_before  # opposite shift directions in one pass
+
+    # Regression: adjacent touching notes (gap==0) must have monotonic cosine pitchmap ramp,
+    # and 20 ms unvoiced gap must smoothly cosine-fade blend_w with zero 1-sample step cliffs.
+    from backend.services.pitch_correction import _build_pitchmap_and_blend_mask
+
+    pts_touch, bw_touch = _build_pitchmap_and_blend_mask(20000, sr, [(0, 10000, 100.0), (10000, 20000, -100.0)], 2400)
+    ramp_vals = [semi for idx, semi in pts_touch if 11680 <= idx <= 13120]
+    assert len(ramp_vals) >= 4
+    assert all(a >= b - 1e-6 for a, b in itertools.pairwise(ramp_vals))  # strictly non-increasing (+1 -> -1)
+    assert float(np.max(np.abs(np.diff(bw_touch)))) < 0.01
+
+    _, bw_gap = _build_pitchmap_and_blend_mask(22000, sr, [(0, 10000, 100.0), (10960, 22000, -100.0)], 2400)
+    assert float(np.max(np.abs(np.diff(bw_gap)))) < 0.01  # zero click step across 20 ms gap
+    assert bw_gap[10480] == 0.0  # consonant midpoint remains bit-exact dry
+
+
+def test_pro_vocal_chain_primitives_and_all_styles() -> None:
+    sr = KARAOKE_SAMPLE_RATE
+
+    # 1. Phrase vocal rider narrows quiet-vs-loud phrase ratio without lifting 22 dB SNR room hiss
+    rng = np.random.default_rng(9)
+    t_long = np.arange(int(2.4 * sr), dtype=np.float64) / sr
+    sig_rider = np.zeros_like(t_long, dtype=np.float32)
+    sig_rider[int(0.2 * sr) : int(0.8 * sr)] = (0.09 * np.sin(2.0 * np.pi * 220.0 * t_long[int(0.2 * sr) : int(0.8 * sr)])).astype(np.float32)
+    sig_rider[int(1.0 * sr) : int(1.6 * sr)] = (0.36 * np.sin(2.0 * np.pi * 220.0 * t_long[int(1.0 * sr) : int(1.6 * sr)])).astype(np.float32)
+    # Add realistic ~22 dB SNR phone-memo hiss floor across the tail
+    hiss_rms = 0.018
+    sig_rider[int(1.8 * sr) :] = (rng.standard_normal(int(0.6 * sr)).astype(np.float32) * hiss_rms)
+    ridden = apply_phrase_vocal_rider(sig_rider, sr, max_boost_db=4.0, max_cut_db=4.0)
+    q_in = float(np.sqrt(np.mean(sig_rider[int(0.3 * sr) : int(0.7 * sr)] ** 2)))
+    l_in = float(np.sqrt(np.mean(sig_rider[int(1.1 * sr) : int(1.5 * sr)] ** 2)))
+    q_out = float(np.sqrt(np.mean(ridden[int(0.3 * sr) : int(0.7 * sr)] ** 2)))
+    l_out = float(np.sqrt(np.mean(ridden[int(1.1 * sr) : int(1.5 * sr)] ** 2)))
+    assert (l_out / q_out) < (l_in / q_in) * 0.65
+    tail_in_rms = float(np.sqrt(np.mean(sig_rider[int(1.9 * sr) : int(2.3 * sr)] ** 2)))
+    tail_out_rms = float(np.sqrt(np.mean(ridden[int(1.9 * sr) : int(2.3 * sr)] ** 2)))
+    assert 20.0 * np.log10(tail_out_rms / tail_in_rms) < 0.5  # room hiss stays unboosted
+
+    # 2. Dynamic mud control attenuates dominant 280 Hz buildup
+    t1 = np.arange(sr, dtype=np.float64) / sr
+    muddy = (0.35 * np.sin(2.0 * np.pi * 280.0 * t1)).astype(np.float32)
+    de_muddied = apply_dynamic_mud_control(muddy, sr, max_cut_db=3.0)
+    assert float(np.sqrt(np.mean(de_muddied ** 2))) < float(np.sqrt(np.mean(muddy ** 2))) * 0.90
+
+    # 3. Parallel harmonic warmth adds upper harmonic content without clipping
+    pure_2k = (0.28 * np.sin(2.0 * np.pi * 2000.0 * t1)).astype(np.float32)
+    warmed = apply_parallel_harmonic_warmth(pure_2k, sr, mix=0.10)
+    freqs = np.fft.rfftfreq(t1.shape[0], d=1.0 / sr)
+    mag_before = np.abs(np.fft.rfft(pure_2k))
+    mag_after = np.abs(np.fft.rfft(warmed))
+    harm_mask = (freqs >= 3900.0) & (freqs <= 6100.0)
+    assert float(np.max(mag_after[harm_mask])) > float(np.max(mag_before[harm_mask])) * 2.0
+    assert float(np.max(np.abs(warmed))) < 0.95
+
+    # 4. Pre-delayed FDN plate reverb produces stereo tail after onset
+    burst = np.zeros(sr, dtype=np.float32)
+    burst[int(0.05 * sr) : int(0.15 * sr)] = (0.3 * np.sin(2.0 * np.pi * 440.0 * t1[: int(0.10 * sr)])).astype(np.float32)
+    rev = apply_fdn_plate_reverb(burst, sr, room_size=0.5, damping=0.6, predelay_ms=30.0)
+    assert rev.shape == (sr, 2)
+    assert float(np.max(np.abs(rev[: int(0.075 * sr)]))) < 1e-3  # pre-delay gap stays dry
+    assert float(np.sqrt(np.mean(rev[int(0.25 * sr) : int(0.55 * sr)] ** 2))) > 1e-3
+    assert not np.allclose(rev[:, 0], rev[:, 1])  # stereo decorrelated
+
+    # 5. Ducked stereo delay blooms in gap after vocal stops and ducks during active singing
+    phrase = np.zeros(sr, dtype=np.float32)
+    phrase[int(0.10 * sr) : int(0.45 * sr)] = (0.3 * np.sin(2.0 * np.pi * 1000.0 * t1[: int(0.35 * sr)])).astype(np.float32)
+    dly_ducked = apply_ducked_stereo_delay(phrase, sr, mix=0.10)
+    assert dly_ducked.shape == (sr, 2)
+    assert float(np.sqrt(np.mean(dly_ducked[int(0.48 * sr) : int(0.65 * sr)] ** 2))) > 1e-3
+    assert float(np.sqrt(np.mean(dly_ducked[int(0.20 * sr) : int(0.35 * sr)] ** 2))) < float(
+        np.sqrt(np.mean(phrase[int(0.20 * sr) : int(0.35 * sr)] ** 2))
+    ) * 0.08
+
+    # 6. All 4 vocal style profiles run cleanly and produce genuinely distinct tonal shaping
+    demo_vox = _synth_vibrato_note(330.0, 1.0, sr=sr, vibrato_cents=10.0)
+    style_outputs: dict[str, np.ndarray] = {}
+    for style_name in VOCAL_STYLE_PROFILES:
+        styled, backend = apply_studio_vocal_chain(demo_vox, sr, reverb_amount=0.30, vocal_style=style_name)
+        assert styled.shape == (demo_vox.shape[0], 2)
+        assert np.all(np.isfinite(styled))
+        assert backend in ("pedalboard", "scipy_dsp")
+        assert float(np.max(np.abs(styled))) < 1.5
+        style_outputs[style_name] = styled
+    assert not np.allclose(style_outputs["studio_pop"], style_outputs["acoustic"], atol=1e-3)
+    assert not np.allclose(style_outputs["warm_ballad"], style_outputs["natural"], atol=1e-3)
+
+
+def test_master_chunked_true_peak_no_boundary_overshoot() -> None:
+    sr = KARAOKE_SAMPLE_RATE
+    duration_sec = 7.0  # spans the 5.0 s internal chunk boundary
+    t = np.arange(int(duration_sec * sr), dtype=np.float64) / sr
+    fade_n = round(0.050 * sr)
+    env = np.ones_like(t)
+    env[:fade_n] = np.linspace(0.0, 1.0, fade_n)
+    env[-fade_n:] = np.linspace(1.0, 0.0, fade_n)
+    amp = 10.0 ** (-1.0 / 20.0)  # -1.00 dBTP (0.89125)
+    mono = (amp * env * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    stereo = np.stack([mono, mono], axis=-1)
+
+    _, measured_lufs, measured_peak_db = master_normalize_and_limit(stereo, sr, target_lufs=-4.0)
+    assert -4.3 <= measured_lufs <= -3.8
+    assert measured_peak_db <= -0.95
+
+
+def test_rubberband_pitchmap_hot_peak_preserves_gain() -> None:
+    if shutil.which("rubberband") is None:
+        pytest.skip("rubberband CLI not installed")
+    from backend.services.pitch_correction import _shift_track_rubberband_pitchmap
+
+    sr = KARAOKE_SAMPLE_RATE
+    t = np.arange(int(2.0 * sr), dtype=np.float64) / sr
+    mono = (0.30 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    # Brief hot burst near full scale that previously triggered Rubber Band clipping restarts.
+    burst_s = int(1.50 * sr)
+    burst_e = burst_s + round(0.015 * sr)
+    mono[burst_s:burst_e] = (0.98 * np.sin(2.0 * np.pi * 1200.0 * t[burst_s:burst_e])).astype(np.float32)
+
+    out = _shift_track_rubberband_pitchmap(mono, sr, [(int(0.1 * sr), int(1.4 * sr), 50.0)])
+    assert out is not None
+    in_rms = float(np.sqrt(np.mean(mono[int(0.4 * sr) : int(1.1 * sr)] ** 2)))
+    out_rms = float(np.sqrt(np.mean(out[int(0.4 * sr) : int(1.1 * sr)] ** 2)))
+    delta_db = 20.0 * np.log10(max(out_rms, 1e-9) / max(in_rms, 1e-9))
+    assert -0.5 <= delta_db <= 0.5
+
+
+def test_phrase_vocal_rider_ignores_room_noise_during_long_pauses() -> None:
+    sr = KARAOKE_SAMPLE_RATE
+    rng = np.random.default_rng(42)
+    n = int(10.0 * sr)
+    t = np.arange(n, dtype=np.float64) / sr
+    # 76% -48 dBFS room floor + 12% quiet verse (-25 dBFS) + 12% loud chorus (-14 dBFS)
+    sig = (rng.standard_normal(n).astype(np.float32) * 0.004)
+    verse_s, verse_e = int(2.0 * sr), int(3.2 * sr)
+    chorus_s, chorus_e = int(6.0 * sr), int(7.2 * sr)
+    sig[verse_s:verse_e] += (0.056 * np.sqrt(2.0) * np.sin(2.0 * np.pi * 220.0 * t[verse_s:verse_e])).astype(np.float32)
+    sig[chorus_s:chorus_e] += (0.20 * np.sqrt(2.0) * np.sin(2.0 * np.pi * 220.0 * t[chorus_s:chorus_e])).astype(np.float32)
+
+    ridden = apply_phrase_vocal_rider(sig, sr, max_boost_db=4.0, max_cut_db=4.0)
+
+    def rms_db(arr: np.ndarray) -> float:
+        return 20.0 * float(np.log10(max(float(np.sqrt(np.mean(arr ** 2))), 1e-9)))
+
+    in_verse_db = rms_db(sig[int(2.2 * sr) : int(3.0 * sr)])
+    out_verse_db = rms_db(ridden[int(2.2 * sr) : int(3.0 * sr)])
+    in_chorus_db = rms_db(sig[int(6.2 * sr) : int(7.0 * sr)])
+    out_chorus_db = rms_db(ridden[int(6.2 * sr) : int(7.0 * sr)])
+    in_floor_db = rms_db(sig[int(0.4 * sr) : int(1.6 * sr)])
+    out_floor_db = rms_db(ridden[int(0.4 * sr) : int(1.6 * sr)])
+
+    assert out_verse_db >= in_verse_db - 0.5
+    assert (out_chorus_db - out_verse_db) < (in_chorus_db - in_verse_db) - 1.0
+    assert out_floor_db <= in_floor_db + 0.5
+
+

@@ -7,6 +7,7 @@ import { formatTimePrecise } from "../../types";
 interface RecordStepProps {
   track: KaraokeTrackInfo;
   recorder: UseWavRecorderState;
+  isActive?: boolean;
   onNext: () => void;
   t: Record<string, string>;
 }
@@ -40,13 +41,47 @@ function loadYouTubeIframeApi(): Promise<void> {
   return ytApiPromise;
 }
 
-export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
+export function RecordStep({ track, recorder, isActive = true, onNext, t }: RecordStepProps) {
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YT.Player | null>(null);
   const ytReadyRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const latestPeakRef = useRef(-60);
   const [ytFailed, setYtFailed] = useState(false);
+  const [peakHoldDbfs, setPeakHoldDbfs] = useState(-60);
+
+  latestPeakRef.current = recorder.peakDbfs;
+
+  useEffect(() => {
+    if (!recorder.isRecording) {
+      setPeakHoldDbfs(-60);
+      return undefined;
+    }
+    const interval = window.setInterval(() => {
+      setPeakHoldDbfs((prev) => {
+        const cur = latestPeakRef.current;
+        return cur >= prev ? cur : Math.max(cur, prev - 3.0);
+      });
+    }, 220);
+    return () => window.clearInterval(interval);
+  }, [recorder.isRecording]);
+
+  useEffect(() => {
+    if (recorder.isRecording && recorder.peakDbfs > peakHoldDbfs) {
+      setPeakHoldDbfs(recorder.peakDbfs);
+    }
+  }, [peakHoldDbfs, recorder.isRecording, recorder.peakDbfs]);
+
+  const takeAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    if (!isActive) {
+      if (ytReadyRef.current) ytPlayerRef.current?.pauseVideo();
+      audioRef.current?.pause();
+      takeAudioRef.current?.pause();
+    }
+  }, [isActive]);
 
   useEffect(() => {
     setYtFailed(false);
@@ -120,34 +155,28 @@ export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
 
   const meterPct = Math.max(0, Math.min(100, ((recorder.peakDbfs + 60) / 60) * 100));
   const rmsPct = Math.max(0, Math.min(100, ((recorder.rmsDbfs + 60) / 60) * 100));
+  const holdPct = Math.max(0, Math.min(100, ((peakHoldDbfs + 60) / 60) * 100));
 
   return (
-    <div className="space-y-5">
-      <div
-        className="flex items-start gap-3 px-4 py-3 rounded-xl text-sm"
-        style={{
-          backgroundColor: "var(--surface-soft)",
-          color: "var(--ink-primary)",
-          border: "1px solid var(--border-hairline)",
-        }}
-      >
+    <div className="space-y-4">
+      <div className="flex items-start gap-2.5 px-1 text-xs sm:text-sm" style={{ color: "var(--ink-secondary)" }}>
         <Headphones className="w-4 h-4 mt-0.5 shrink-0" style={{ color: "var(--warning)" }} />
         <p>{t.headphoneBanner}</p>
       </div>
 
-      <section className="vs-card p-5 space-y-5">
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <h2 className="text-base font-semibold tracking-tight truncate">{track.title}</h2>
-            <p className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
-              48 kHz mono PCM · Filters disabled (raw studio capture)
+      <section className="vs-card p-5 sm:p-6 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <h2 className="text-base sm:text-lg font-semibold truncate">{track.title}</h2>
+            <p className="text-xs font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
+              48 kHz mono PCM · Raw mic capture
             </p>
           </div>
           {recorder.recording && !recorder.isRecording && (
             <button
               type="button"
               onClick={onNext}
-              className="vs-btn-primary px-4 py-2 text-xs sm:text-sm inline-flex items-center gap-1.5 shrink-0"
+              className="vs-btn-primary px-5 py-2 text-xs sm:text-sm inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
             >
               {t.continueToSync}
               <ArrowRight className="w-4 h-4" />
@@ -158,44 +187,49 @@ export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
         {track.youtube_id && !ytFailed ? (
           <div
             className="w-full aspect-video rounded-xl overflow-hidden"
-            style={{ backgroundColor: "var(--surface-soft)" }}
+            style={{ backgroundColor: "var(--media-stage)" }}
           >
             <div ref={ytContainerRef} className="w-full h-full" />
           </div>
         ) : (
-          <div className="space-y-1.5">
+          <div className="vs-well p-4 space-y-2">
             {track.youtube_id && ytFailed && (
-              <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
-                YouTube video player unavailable — using cached backing audio instead.
+              <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                YouTube video player unavailable — playing cached backing audio instead.
               </p>
             )}
             <audio ref={audioRef} controls src={track.beat_preview_url} className="w-full" />
           </div>
         )}
 
-        {/* Live mic level meter */}
+        {/* Precision studio input meter with RMS glow, peak hold, and -1 dBFS ceiling */}
         <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
               Input Level ({recorder.actualSampleRate ? `${(recorder.actualSampleRate / 1000).toFixed(1)} kHz` : "48.0 kHz"})
             </span>
             <span
-              className="font-semibold tabular-nums"
+              className="font-mono font-semibold tabular-nums"
               style={{ color: recorder.isClipping ? "var(--danger)" : "var(--ink-primary)" }}
             >
               {recorder.peakDbfs.toFixed(1)} dBFS
             </span>
           </div>
           <div
-            className="relative h-3 rounded-full overflow-hidden"
-            style={{ backgroundColor: "var(--surface-soft)" }}
+            role="meter"
+            aria-label="Microphone input level in dBFS"
+            aria-valuemin={-60}
+            aria-valuemax={0}
+            aria-valuenow={Math.round(recorder.peakDbfs)}
+            className="relative h-2.5 rounded-full overflow-hidden"
+            style={{ backgroundColor: "var(--surface-soft)", border: "1px solid var(--border-hairline)" }}
           >
             <div
               className="absolute inset-y-0 left-0 rounded-full transition-all duration-75"
               style={{
                 width: `${rmsPct}%`,
                 backgroundColor: "var(--success)",
-                opacity: 0.45,
+                opacity: 0.4,
               }}
             />
             <div
@@ -209,7 +243,17 @@ export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
                     : "var(--success)",
               }}
             />
-            {/* -1 dBFS threshold marker */}
+            {holdPct > 2 && (
+              <div
+                aria-hidden="true"
+                className="absolute inset-y-0 w-0.5 transition-all duration-100"
+                style={{
+                  left: `${holdPct}%`,
+                  backgroundColor: peakHoldDbfs > -1 ? "var(--danger)" : "var(--ink-primary)",
+                  opacity: 0.85,
+                }}
+              />
+            )}
             <div
               aria-hidden="true"
               className="absolute inset-y-0 w-0.5"
@@ -219,25 +263,28 @@ export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
           {recorder.isClipping && (
             <p className="text-xs font-medium inline-flex items-center gap-1.5" style={{ color: "var(--danger)" }}>
               <AlertTriangle className="w-3.5 h-3.5" />
-              Peaking above -1 dBFS — move slightly back from the microphone or lower input gain.
+              Peaking above -1 dBFS — step slightly back from the microphone or lower input gain.
             </p>
           )}
         </div>
 
-        {/* Transport controls */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onClick={() => void handleToggleRecord()}
-              className="vs-btn-primary px-5 py-2.5 text-sm inline-flex items-center gap-2"
-              style={recorder.isRecording ? { backgroundColor: "var(--danger)", color: "#ffffff" } : undefined}
+              className="vs-btn-primary px-5 py-2.5 text-sm inline-flex items-center gap-2 cursor-pointer"
+              style={
+                recorder.isRecording
+                  ? { backgroundColor: "var(--danger)", color: "var(--danger-ink)" }
+                  : undefined
+              }
             >
               {recorder.isRecording ? <Square className="w-4 h-4 fill-current" /> : <Mic className="w-4 h-4" />}
               {recorder.isRecording ? t.stopBtn : t.recordBtn}
             </button>
 
-            <span className="text-sm font-semibold tabular-nums" style={{ color: "var(--ink-secondary)" }}>
+            <span className="text-sm font-mono font-semibold tabular-nums" style={{ color: "var(--ink-secondary)" }}>
               {formatTimePrecise(recorder.durationSec)}
             </span>
 
@@ -245,7 +292,7 @@ export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
               <button
                 type="button"
                 onClick={handleRetake}
-                className="vs-btn-secondary px-4 py-2 text-xs font-medium inline-flex items-center gap-1.5"
+                className="vs-btn-secondary px-3.5 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
                 {t.retakeBtn}
@@ -269,7 +316,7 @@ export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
               type="button"
               disabled={recorder.isRecording}
               onClick={() => uploadInputRef.current?.click()}
-              className="vs-btn-secondary px-3.5 py-2 text-xs font-medium inline-flex items-center gap-1.5"
+              className="vs-btn-secondary px-3.5 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               <UploadCloud className="w-3.5 h-3.5" />
               {t.uploadRawTake}
@@ -278,11 +325,11 @@ export function RecordStep({ track, recorder, onNext, t }: RecordStepProps) {
         </div>
 
         {recorder.recording && !recorder.isRecording && (
-          <div className="pt-2 space-y-2 border-t" style={{ borderColor: "var(--border-hairline)" }}>
-            <span className="block text-xs font-medium" style={{ color: "var(--ink-muted)" }}>
-              Captured Take ({formatTimePrecise(recorder.recording.durationSec)} · 48 kHz WAV)
+          <div className="pt-4 space-y-2 border-t" style={{ borderColor: "var(--border-hairline)" }}>
+            <span className="block text-xs font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
+              Captured Take · {formatTimePrecise(recorder.recording.durationSec)} · 48 kHz WAV
             </span>
-            <audio controls src={recorder.recording.objectUrl} className="w-full" />
+            <audio ref={takeAudioRef} controls src={recorder.recording.objectUrl} className="w-full" />
           </div>
         )}
 

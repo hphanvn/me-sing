@@ -97,28 +97,38 @@ make verify   # Runs boundary check, ruff lint, pytest suite, TypeScript check &
 
 ## 6. Karaoke Studio (48 kHz Transparent Pitch Correction & Studio Mix)
 
-Open **`/karaoke`** in the web app to follow the 4-step workflow:
-1. **Choose Track:** Paste a YouTube karaoke URL or upload an MP3/WAV/M4A backing track to cache a 48 kHz 24-bit `beat.wav` and auto-detect Key, Scale, BPM, and A4 Reference Tuning Offset (`tuning_offset_cents`).
-2. **Record:** Sing along with headphones using the embedded YouTube karaoke player; captures raw 48 kHz mono PCM WAV via `AudioWorklet` with echo cancellation, noise suppression, and AGC disabled.
-3. **Sync & Settings:** Align timing (`-250` to `+250 ms` slider + optional beep calibration + 10s loop preview) and choose Subtle (50%), Natural (70%), or Polished (85%) correction strength, Reverb Send, and Vocal Volume.
-4. **Result & Export:** Poll DSP stage progress, audition instant A/B (**Raw Voice** vs **Studio Enhanced**), and download the `-14 LUFS` / `-1 dBFS` **320 kbps CBR MP3**.
+Open **`/karaoke`** in the web app and toggle between two modes:
+- **Record with YouTube Karaoke** (4-step flow): Paste a YouTube karaoke URL or upload a backing track (48 kHz 24-bit `beat.wav` + Key/Scale/BPM/Tuning analysis), record raw 48 kHz mono PCM WAV with browser filters disabled, align latency (`-250` to `+250 ms` + beep calibration + 10s loop preview), and export A/B-compared **320 kbps CBR MP3**.
+- **Upload & Enhance Existing File:** Drag-and-drop `.m4a` (iOS/Android), `.mp3`, `.wav`, `.ogg`, or `.flac`, choose **Auto Detect**, **A Cappella / Voice Only** (cleaned single-pass `swift-f0` pitch-histogram tonal center + boosted room noise cleanup), or **Song with Backing Music** (`audio-separator` BS-RoFormer / Mel-Band RoFormer → `demucs` htdemucs → DSP Mid/Side fallback + phase-aligned remix), pick a vocal style (**Natural**, **Studio Pop**, **Warm Ballad**, **Acoustic Raw**), and compare **Original** vs **Studio Enhanced** on a synced `wavesurfer.js` A/B mastering deck.
 
 ### Standalone CLI Audit (No UI Needed)
 ```bash
+# Two-track karaoke mode
 .venv/bin/python -m backend.scripts.test_pipeline \
   --beat path/to/beat.wav \
   --vocal path/to/vocal.wav \
   --out-dir data/cli_audit \
   --latency-ms 0 \
+  --style studio_pop \
   --strength 0.70 \
   --shifter rubberband   # or: parselmouth | auto
-```
-Outputs `final_mix.mp3`, `raw_mix.mp3`, and `audit_report.json` with detected notes, cent shifts, backends used, LUFS, and peak dBFS.
 
-### Optional Karaoke DSP Backends
-Default permissive stack runs out of the box (`librosa.pyin`, `rubberband` R3 CLI, `noisereduce`, SciPy studio chain, `pyloudnorm`). Optionally install:
-- `pip install torchfcpe` (preferred F0 tracker; falls back to `librosa.pyin`)
+# Single pre-recorded file mode (vocal_only | mixed_with_music | auto)
+.venv/bin/python -m backend.scripts.test_pipeline \
+  --single-file path/to/recording.m4a \
+  --mode vocal_only \
+  --style warm_ballad \
+  --cleanup-strength 0.50 \
+  --out-dir data/cli_audit
+```
+Outputs `final_mix.mp3`, `raw_mix.mp3`, and `audit_report.json` with detected notes, cent shifts, vocal style, backends used, LUFS, and peak dBTP.
+
+### Default & Optional Karaoke DSP Backends
+Default permissive stack runs out of the box (`swift-f0` ONNX F0 tracker with `librosa.pyin` fallback, single-pass `rubberband` R3 `--pitchmap` CLI, `soxr` VHQ resampling, `noisereduce`, pro SciPy vocal chain with phrase rider, dynamic mud control, parallel harmonic warmth, pre-delayed FDN plate reverb, ducked stereo delay, and `pyloudnorm`). Optionally install:
+- `pip install torchfcpe` (optional secondary neural F0 tracker; `swift-f0` is default)
 - `pip install deepfilternet` (preferred noise cleanup; falls back to `noisereduce`)
+- `pip install "audio-separator[gpu]"` (BS-RoFormer / Mel-Band RoFormer primary stem separator; falls back to `demucs` then DSP Mid/Side)
+- `pip install demucs` (optional `htdemucs --two-stems=vocals` secondary separator)
 - `pip install praat-parselmouth` (GPLv3 TD-PSOLA pitch shifter option via `PITCH_SHIFTER_BACKEND=parselmouth`)
 - `pip install pedalboard` (GPLv3 C++ DSP vocal chain & true-peak limiter)
 - `essentia` (optional key extractor; falls back to Krumhansl-Schmuckler chromagram correlation)

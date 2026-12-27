@@ -178,6 +178,12 @@ export const api = {
       body: formData,
     }),
 
+  enhanceExistingFile: (formData: FormData) =>
+    request<KaraokeJobSubmitResponse>("/api/jobs/enhance-file", {
+      method: "POST",
+      body: formData,
+    }),
+
   getJobStatus: (jobId: string) => request<JobStatus>(`/api/jobs/${jobId}`),
 };
 

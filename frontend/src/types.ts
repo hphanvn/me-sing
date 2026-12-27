@@ -115,6 +115,9 @@ export interface ProjectDetail extends ProjectSummary {
   renders: RenderRecord[];
 }
 
+export type EnhanceInputType = "auto" | "vocal_only" | "mixed_with_music";
+export type VocalStyle = "natural" | "studio_pop" | "warm_ballad" | "acoustic";
+
 export interface JobStatus {
   id: string;
   project_id: string;
@@ -124,7 +127,8 @@ export interface JobStatus {
     | "render_solo"
     | "render_duet"
     | "remix"
-    | "karaoke_enhance";
+    | "karaoke_enhance"
+    | "enhance_file";
   status: "queued" | "running" | "done" | "error";
   stage: JobStage;
   progress: number;
@@ -152,8 +156,14 @@ export interface KaraokeMetrics {
   duration_sec: number;
   key_used: string;
   scale_used: ScaleMode;
+  detected_key?: string;
+  detected_scale?: ScaleMode;
+  resolved_mode?: "vocal_only" | "mixed_with_music";
+  separation_backend?: string;
+  background_cleanup_strength?: number;
+  vocal_style?: VocalStyle;
   tuning_offset_cents: number;
-  latency_offset_ms: number;
+  latency_offset_ms?: number;
   correction_strength: number;
   reverb_amount: number;
   vocal_gain_db: number;

@@ -15,10 +15,12 @@ from backend.audio import validate_youtube_url
 from backend.config import get_settings
 from backend.db import execute_write, fetch_one, utc_now_iso
 from backend.schemas import (
+    EnhanceInputType,
     JobStage,
     KaraokeJobSubmitOut,
     ScaleMode,
     TrackPrepareOut,
+    VocalStyle,
 )
 from backend.services import (
     analyze_backing_track,
@@ -26,6 +28,7 @@ from backend.services import (
     prepare_uploaded_track,
     prepare_youtube_track,
     run_karaoke_enhancement_pipeline,
+    run_single_file_enhancement_pipeline,
 )
 from backend.workers import JobReporter, get_job_runner
 
@@ -239,6 +242,45 @@ def _validate_process_params(
     return key_used, scale_used
 
 
+_ALLOWED_VOCAL_STYLES = {"natural", "studio_pop", "warm_ballad", "acoustic"}
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+
+def _validate_vocal_style(raw: str) -> VocalStyle:
+    norm = raw.strip().lower()
+    if norm not in _ALLOWED_VOCAL_STYLES:
+        allowed = ", ".join(sorted(_ALLOWED_VOCAL_STYLES))
+        raise HTTPException(status_code=400, detail=f"vocal_style must be one of: {allowed}.")
+    return cast(VocalStyle, norm)
+
+
+async def _stream_upload_to_staging(upload: UploadFile, ext: str, label: str) -> Path:
+    """Stream an UploadFile to disk in 1 MB chunks off the event loop, enforcing MAX_UPLOAD_BYTES."""
+    staging_dir = get_settings().karaoke_jobs_dir / "_staging"
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    staged_path = staging_dir / f"{uuid.uuid4().hex}{ext}"
+    total = 0
+    try:
+        fh = await asyncio.to_thread(staged_path.open, "wb")
+        try:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail=f"Uploaded {label} exceeds 200 MB limit.")
+                await asyncio.to_thread(fh.write, chunk)
+        finally:
+            await asyncio.to_thread(fh.close)
+        if total == 0:
+            raise HTTPException(status_code=400, detail=f"Uploaded {label} is empty.")
+        return staged_path
+    except BaseException:
+        staged_path.unlink(missing_ok=True)
+        raise
+
+
 @router.post("/jobs/process", response_model=KaraokeJobSubmitOut, status_code=202)
 async def submit_karaoke_job(
     track_id: Annotated[str, Form()],
@@ -249,6 +291,7 @@ async def submit_karaoke_job(
     correction_strength: Annotated[float, Form()] = 0.70,
     reverb_amount: Annotated[float, Form()] = 0.25,
     vocal_gain_db: Annotated[float, Form()] = 0.0,
+    vocal_style: Annotated[str, Form()] = "natural",
 ) -> KaraokeJobSubmitOut:
     """Upload raw_vocal.wav and run the offline transparent pitch-correction & studio mix pipeline."""
     track = await fetch_one("SELECT * FROM karaoke_tracks WHERE id = ?", (track_id,))
@@ -258,6 +301,7 @@ async def submit_karaoke_job(
     if not beat_path.is_file():
         raise HTTPException(status_code=404, detail="Cached beat.wav file is missing.")
 
+    parsed_style = _validate_vocal_style(vocal_style)
     key_used, scale_used = _validate_process_params(
         latency_offset_ms=latency_offset_ms,
         correction_strength=correction_strength,
@@ -269,12 +313,6 @@ async def submit_karaoke_job(
         default_scale=cast(ScaleMode, track["detected_scale"]),
     )
 
-    vocal_bytes = await raw_vocal.read(MAX_UPLOAD_BYTES + 1)
-    if not vocal_bytes:
-        raise HTTPException(status_code=400, detail="Uploaded raw_vocal audio is empty.")
-    if len(vocal_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Uploaded vocal audio exceeds 200 MB limit.")
-
     settings = get_settings()
     runner = get_job_runner()
     track_title = str(track["title"])
@@ -283,12 +321,7 @@ async def submit_karaoke_job(
     if upload_ext not in {".wav", ".flac", ".ogg", ".mp3", ".m4a", ".webm"}:
         upload_ext = ".wav"
 
-    # Stage upload to disk immediately so large vocal buffers are not held in RAM while queued on _gpu_lock.
-    staging_dir = settings.karaoke_jobs_dir / "_staging"
-    staging_dir.mkdir(parents=True, exist_ok=True)
-    staged_path = staging_dir / f"{uuid.uuid4().hex}{upload_ext}"
-    staged_path.write_bytes(vocal_bytes)
-    del vocal_bytes
+    staged_path = await _stream_upload_to_staging(raw_vocal, upload_ext, "raw_vocal audio")
 
     async def _run_pipeline(reporter: JobReporter) -> dict[str, Any]:
         # Save under the runner-assigned job_id directory
@@ -325,6 +358,7 @@ async def submit_karaoke_job(
             correction_strength=correction_strength,
             reverb_amount=reverb_amount,
             vocal_gain_db=vocal_gain_db,
+            vocal_style=parsed_style,
             deadband_cents=settings.karaoke_deadband_cents,
             max_shift_cents=settings.karaoke_max_shift_cents,
             target_lufs=settings.karaoke_target_lufs,
@@ -349,6 +383,7 @@ async def submit_karaoke_job(
                 "correction_strength": res.correction_strength,
                 "reverb_amount": res.reverb_amount,
                 "vocal_gain_db": res.vocal_gain_db,
+                "vocal_style": res.vocal_style,
                 "auto_vocal_gain_db": res.auto_vocal_gain_db,
                 "integrated_lufs": res.integrated_lufs,
                 "true_peak_dbfs": res.true_peak_dbfs,
@@ -378,10 +413,173 @@ async def submit_karaoke_job(
     return KaraokeJobSubmitOut(**job.model_dump(), job_id=job.id)
 
 
+_ALLOWED_ENHANCE_EXTS = {".m4a", ".mp3", ".wav", ".ogg", ".flac", ".aac", ".webm"}
+_KARAOKE_JOB_TYPES = {"karaoke_enhance", "enhance_file"}
+
+
+@router.post("/jobs/enhance-file", response_model=KaraokeJobSubmitOut, status_code=202)
+async def submit_enhance_file_job(
+    file: Annotated[UploadFile, File()],
+    input_type: Annotated[str, Form()] = "auto",
+    key_override: Annotated[str | None, Form()] = None,
+    scale_override: Annotated[str | None, Form()] = None,
+    correction_strength: Annotated[float, Form()] = 0.70,
+    reverb_amount: Annotated[float, Form()] = 0.25,
+    vocal_gain_db: Annotated[float, Form()] = 0.0,
+    vocal_style: Annotated[str, Form()] = "natural",
+    background_cleanup_strength: Annotated[float, Form()] = 0.50,
+) -> KaraokeJobSubmitOut:
+    """Upload a pre-recorded file (.m4a/.mp3/.wav/.ogg/.flac) and enhance as vocal-only or mixed song."""
+    norm_input_type = input_type.strip().lower()
+    if norm_input_type not in ("auto", "vocal_only", "mixed_with_music"):
+        raise HTTPException(
+            status_code=400,
+            detail="input_type must be 'auto', 'vocal_only', or 'mixed_with_music'.",
+        )
+    if not (0.0 <= background_cleanup_strength <= 1.0):
+        raise HTTPException(
+            status_code=400,
+            detail="background_cleanup_strength must be between 0.0 and 1.0.",
+        )
+
+    parsed_style = _validate_vocal_style(vocal_style)
+    safe_name = Path(file.filename or "recording.wav").name
+    ext = Path(safe_name).suffix.lower()
+    if ext not in _ALLOWED_ENHANCE_EXTS:
+        allowed_str = ", ".join(sorted(_ALLOWED_ENHANCE_EXTS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported audio format '{ext}'. Supported: {allowed_str}",
+        )
+
+    parsed_key: str | None = None
+    if key_override and key_override.strip():
+        try:
+            parsed_key = normalize_key_name(key_override)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    parsed_scale: ScaleMode | None = None
+    if scale_override and scale_override.strip():
+        low_scale = scale_override.strip().lower()
+        if low_scale not in ("major", "minor"):
+            raise HTTPException(status_code=400, detail="scale_override must be 'major' or 'minor'.")
+        parsed_scale = cast(ScaleMode, low_scale)
+
+    # Reuse range checks for correction_strength, reverb_amount, vocal_gain_db.
+    _validate_process_params(
+        latency_offset_ms=0.0,
+        correction_strength=correction_strength,
+        reverb_amount=reverb_amount,
+        vocal_gain_db=vocal_gain_db,
+        key_override=None,
+        scale_override=None,
+        default_key="C",
+        default_scale="major",
+    )
+
+    settings = get_settings()
+    runner = get_job_runner()
+    title = Path(safe_name).stem.strip()[:120] or "Enhanced Recording"
+    staged_path = await _stream_upload_to_staging(file, ext, "audio file")
+
+    async def _run_enhance(reporter: JobReporter) -> dict[str, Any]:
+        job_id = reporter.job_id
+        job_dir = settings.karaoke_jobs_dir / job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        input_path = job_dir / f"upload{ext}"
+        try:
+            staged_path.replace(input_path)
+        finally:
+            staged_path.unlink(missing_ok=True)
+
+        loop = asyncio.get_running_loop()
+
+        def _on_progress(stage: JobStage, progress: float, message: str) -> None:
+            future = asyncio.run_coroutine_threadsafe(
+                reporter.update(stage, progress, message),
+                loop,
+            )
+            try:
+                future.result(timeout=5.0)
+            except (TimeoutError, RuntimeError, OSError):
+                future.cancel()
+
+        res = await asyncio.to_thread(
+            run_single_file_enhancement_pipeline,
+            input_path=input_path,
+            output_dir=job_dir,
+            input_type=cast(EnhanceInputType, norm_input_type),
+            key_override=parsed_key,
+            scale_override=parsed_scale,
+            correction_strength=correction_strength,
+            reverb_amount=reverb_amount,
+            vocal_gain_db=vocal_gain_db,
+            vocal_style=parsed_style,
+            background_cleanup_strength=background_cleanup_strength,
+            deadband_cents=settings.karaoke_deadband_cents,
+            max_shift_cents=settings.karaoke_max_shift_cents,
+            target_lufs=settings.karaoke_target_lufs,
+            sample_rate=settings.karaoke_sample_rate,
+            shifter_backend=settings.pitch_shifter_backend,
+            f0_backend=settings.f0_backend,
+            denoise_backend=settings.denoise_backend,
+            mock_ai=settings.mock_ai,
+            progress_cb=_on_progress,
+        )
+        return {
+            "track_id": f"file_{job_id}",
+            "title": title,
+            "raw_audio_url": f"/api/jobs/{job_id}/audio/raw",
+            "enhanced_audio_url": f"/api/jobs/{job_id}/audio/enhanced",
+            "download_url": f"/api/jobs/{job_id}/download",
+            "metrics": {
+                "duration_sec": res.duration_sec,
+                "detected_key": res.detected_key,
+                "detected_scale": res.detected_scale,
+                "key_used": res.key_used,
+                "scale_used": res.scale_used,
+                "resolved_mode": res.resolved_mode,
+                "separation_backend": res.separation_backend,
+                "tuning_offset_cents": res.tuning_offset_cents,
+                "correction_strength": res.correction_strength,
+                "reverb_amount": res.reverb_amount,
+                "vocal_gain_db": res.vocal_gain_db,
+                "vocal_style": res.vocal_style,
+                "background_cleanup_strength": res.background_cleanup_strength,
+                "auto_vocal_gain_db": res.auto_vocal_gain_db,
+                "integrated_lufs": res.integrated_lufs,
+                "true_peak_dbfs": res.true_peak_dbfs,
+                "notes_detected": res.pitch.notes_detected,
+                "notes_corrected": res.pitch.notes_corrected,
+                "notes_deadband_skipped": res.pitch.notes_deadband_skipped,
+                "mean_abs_shift_cents": res.pitch.mean_abs_shift_cents,
+                "max_abs_shift_cents": res.pitch.max_abs_shift_cents,
+                "f0_backend": res.pitch.f0_backend,
+                "shifter_backend": res.pitch.shifter_backend,
+                "denoise_backend": res.denoise_backend,
+                "fx_backend": res.fx_backend,
+            },
+        }
+
+    try:
+        job = await runner.submit(
+            project_id=f"file_{uuid.uuid4().hex[:8]}",
+            job_type="enhance_file",
+            coro_factory=_run_enhance,
+            initial_message="Queued for existing recording enhancement...",
+            require_gpu_lock=True,
+        )
+    except Exception:
+        staged_path.unlink(missing_ok=True)
+        raise
+    return KaraokeJobSubmitOut(**job.model_dump(), job_id=job.id)
+
+
 @router.get("/jobs/{job_id}/audio/{variant}")
 async def stream_karaoke_audio(job_id: str, variant: Literal["raw", "enhanced"]) -> FileResponse:
     job = await get_job_runner().get_job(job_id)
-    if job is None or job.job_type != "karaoke_enhance":
+    if job is None or job.job_type not in _KARAOKE_JOB_TYPES:
         raise HTTPException(status_code=404, detail="Karaoke job not found.")
     if job.status != "done":
         raise HTTPException(status_code=409, detail="Karaoke job is not finished yet.")
@@ -397,7 +595,7 @@ async def stream_karaoke_audio(job_id: str, variant: Literal["raw", "enhanced"])
 @router.get("/jobs/{job_id}/download")
 async def download_karaoke_mp3(job_id: str) -> FileResponse:
     job = await get_job_runner().get_job(job_id)
-    if job is None or job.job_type != "karaoke_enhance":
+    if job is None or job.job_type not in _KARAOKE_JOB_TYPES:
         raise HTTPException(status_code=404, detail="Karaoke job not found.")
     if job.status != "done":
         raise HTTPException(status_code=409, detail="Karaoke job is not finished yet.")

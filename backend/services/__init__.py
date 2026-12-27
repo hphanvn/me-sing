@@ -4,6 +4,7 @@ from backend.services.music_analysis import (
     PITCH_CLASSES,
     MusicAnalysisResult,
     analyze_backing_track,
+    analyze_vocal_pitch_histogram,
     build_scale_pitch_classes,
     normalize_key_name,
 )
@@ -16,6 +17,22 @@ from backend.services.pitch_correction import (
     correct_vocal_pitch,
     extract_f0_10ms,
     segment_voiced_notes,
+)
+from backend.services.recording_enhancer import (
+    ResolvedEnhanceMode,
+    SingleFileEnhancementResult,
+    detect_recording_mode,
+    estimate_room_noise_snr_db,
+    run_single_file_enhancement_pipeline,
+    separate_recording_stems,
+)
+from backend.services.vocal_chain import (
+    VOCAL_STYLE_PROFILES,
+    apply_ducked_stereo_delay,
+    apply_dynamic_mud_control,
+    apply_fdn_plate_reverb,
+    apply_parallel_harmonic_warmth,
+    apply_phrase_vocal_rider,
 )
 from backend.services.vocal_mixer import (
     DenoiseBackendPref,
@@ -42,6 +59,7 @@ from backend.services.youtube_service import (
 __all__ = [
     "KARAOKE_SAMPLE_RATE",
     "PITCH_CLASSES",
+    "VOCAL_STYLE_PROFILES",
     "DenoiseBackendPref",
     "F0BackendPref",
     "KaraokePipelineResult",
@@ -49,9 +67,17 @@ __all__ = [
     "NoteCorrectionInfo",
     "PitchCorrectionResult",
     "PreparedTrackFiles",
+    "ResolvedEnhanceMode",
     "ShifterBackendPref",
+    "SingleFileEnhancementResult",
     "analyze_backing_track",
+    "analyze_vocal_pitch_histogram",
+    "apply_ducked_stereo_delay",
     "apply_dynamic_mid_ducking",
+    "apply_dynamic_mud_control",
+    "apply_fdn_plate_reverb",
+    "apply_parallel_harmonic_warmth",
+    "apply_phrase_vocal_rider",
     "apply_studio_vocal_chain",
     "attenuate_breaths",
     "auto_match_vocal_gain",
@@ -60,6 +86,8 @@ __all__ = [
     "compute_note_shift_cents",
     "convert_to_beat_wav_48k24",
     "correct_vocal_pitch",
+    "detect_recording_mode",
+    "estimate_room_noise_snr_db",
     "export_mp3_320k",
     "extract_f0_10ms",
     "load_and_align_vocal",
@@ -69,5 +97,7 @@ __all__ = [
     "prepare_uploaded_track",
     "prepare_youtube_track",
     "run_karaoke_enhancement_pipeline",
+    "run_single_file_enhancement_pipeline",
     "segment_voiced_notes",
+    "separate_recording_stems",
 ]

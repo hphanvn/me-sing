@@ -17,6 +17,7 @@ JobType = Literal[
     "render_duet",
     "remix",
     "karaoke_enhance",
+    "enhance_file",
 ]
 JobStatus = Literal["queued", "running", "done", "error"]
 JobStage = Literal[
@@ -35,6 +36,8 @@ JobStage = Literal[
     "error",
 ]
 ScaleMode = Literal["major", "minor"]
+EnhanceInputType = Literal["auto", "vocal_only", "mixed_with_music"]
+VocalStyle = Literal["natural", "studio_pop", "warm_ballad", "acoustic"]
 
 DEFAULT_BASELINE_F0: dict[VocalType, float] = {
     "male_low": 115.0,

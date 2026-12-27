@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     # loss; keep strictly isolated from the 44,100 Hz RVC Solo/Duet pipeline above.
     karaoke_sample_rate: int = 48000
     pitch_shifter_backend: Literal["rubberband", "parselmouth", "auto"] = "rubberband"
-    f0_backend: Literal["auto", "torchfcpe", "pyin"] = "auto"
+    f0_backend: Literal["auto", "swiftf0", "torchfcpe", "pyin"] = "auto"
     denoise_backend: Literal["auto", "deepfilternet", "noisereduce", "spectral_gate"] = "auto"
     karaoke_default_correction_strength: float = 0.70
     karaoke_deadband_cents: float = 18.0

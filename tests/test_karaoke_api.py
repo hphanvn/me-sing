@@ -149,6 +149,13 @@ async def test_karaoke_track_prepare_and_job_process_e2e(
         )
         assert bad_scale.status_code == 400
 
+        bad_style = await client.post(
+            "/api/jobs/process",
+            data={"track_id": track_id, "vocal_style": "robot"},
+            files={"raw_vocal": ("raw_vocal.wav", vocal_bytes, "audio/wav")},
+        )
+        assert bad_style.status_code == 400
+
         # 5. Full job processing -> poll GET /api/jobs/{job_id} -> A/B stream & download
         submit = await client.post(
             "/api/jobs/process",
@@ -157,6 +164,7 @@ async def test_karaoke_track_prepare_and_job_process_e2e(
                 "latency_offset_ms": "15",
                 "key_override": "A",
                 "scale_override": "minor",
+                "vocal_style": "studio_pop",
                 "correction_strength": "0.70",
                 "reverb_amount": "0.25",
                 "vocal_gain_db": "1.0",
@@ -182,6 +190,7 @@ async def test_karaoke_track_prepare_and_job_process_e2e(
         res = done_job["result"]
         assert res["metrics"]["notes_corrected"] >= 1
         assert res["metrics"]["true_peak_dbfs"] <= -0.95
+        assert res["metrics"]["vocal_style"] == "studio_pop"
 
         raw_mp3 = await client.get(res["raw_audio_url"])
         enh_mp3 = await client.get(res["enhanced_audio_url"])

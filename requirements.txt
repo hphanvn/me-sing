@@ -14,6 +14,8 @@ librosa>=0.10.2
 pyrubberband>=0.4.0
 pyloudnorm>=0.1.1
 noisereduce>=3.0.2
+soxr>=0.5.0
+swift-f0>=0.3.0
 yt-dlp>=2024.12.0
 
 # Dev & testing
@@ -23,13 +25,15 @@ httpx>=0.27.0
 ruff>=0.7.0
 
 # Optional AI packages (install on GPU/production host when MOCK_AI=false):
-# audio-separator[gpu]  # MIT — or audio-separator[cpu] for Milestone 2 real stem separation
+# audio-separator[gpu]  # MIT — BS-RoFormer / Mel-Band RoFormer primary stem separator (or [cpu])
 # rvc-python            # MIT — or rvc-inferpy / RVC_CLI_CMD for Milestone 3 real RVC v2 + RMVPE
 # torch                 # BSD-3-Clause
 # faiss-cpu             # MIT
 
 # Optional Karaoke DSP backends (auto-detected with permissive fallbacks):
-# torchfcpe             # MIT — preferred F0 tracker (fallback: librosa.pyin)
+# audio-separator       # MIT — primary BS-RoFormer / Mel-Band RoFormer separator for Enhance Existing File
+# demucs                # MIT — htdemucs --two-stems=vocals fallback separator (then DSP Mid/Side)
+# torchfcpe             # MIT — optional secondary neural F0 tracker (swift-f0 default, librosa.pyin fallback)
 # deepfilternet         # MIT/Apache-2.0 — preferred lightweight noise cleanup (fallback: noisereduce)
 # essentia              # AGPLv3 — optional key extractor (fallback: Krumhansl-Schmuckler chroma)
 

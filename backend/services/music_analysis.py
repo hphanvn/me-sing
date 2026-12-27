@@ -204,3 +204,77 @@ def analyze_backing_track(beat_path: Path) -> MusicAnalysisResult:
         duration_sec=round(duration_sec, 3),
         analysis_backend=backend,
     )
+
+
+def _match_profile_ks(profile: np.ndarray) -> tuple[str, ScaleMode]:
+    if float(np.std(profile)) < 1e-8:
+        return "C", "major"
+    best_corr = -2.0
+    best_key = "C"
+    best_scale: ScaleMode = "major"
+    for idx, key_name in enumerate(PITCH_CLASSES):
+        rot_major = np.roll(_KS_MAJOR, idx)
+        rot_minor = np.roll(_KS_MINOR, idx)
+        corr_maj = float(np.corrcoef(profile, rot_major)[0, 1])
+        corr_min = float(np.corrcoef(profile, rot_minor)[0, 1])
+        if np.isfinite(corr_maj) and corr_maj > best_corr:
+            best_corr = corr_maj
+            best_key = key_name
+            best_scale = "major"
+        if np.isfinite(corr_min) and corr_min > best_corr:
+            best_corr = corr_min
+            best_key = key_name
+            best_scale = "minor"
+    return best_key, best_scale
+
+
+def analyze_vocal_pitch_histogram(
+    f0_hz: np.ndarray,
+    frame_rms: np.ndarray | None = None,
+) -> tuple[str, ScaleMode, float]:
+    """Estimate (detected_key, detected_scale, tuning_offset_cents) from voiced F0 frames.
+
+    Uses circular mean modulo 100 cents so tuning offsets near ±50 cents never wrap badly,
+    then aligns an RMS-weighted Gaussian pitch-class histogram to Krumhansl-Schmuckler profiles.
+    """
+    arr = np.asarray(f0_hz, dtype=np.float64)
+    valid_mask = np.isfinite(arr) & (arr > 0.0)
+    if int(np.sum(valid_mask)) < 5:
+        return "C", "major", 0.0
+
+    voiced_f0 = arr[valid_mask]
+    cents = 6900.0 + 1200.0 * np.log2(voiced_f0 / 440.0)
+
+    if frame_rms is not None and frame_rms.shape[0] == arr.shape[0]:
+        weights = np.maximum(np.asarray(frame_rms, dtype=np.float64)[valid_mask], 1e-6)
+    else:
+        weights = np.ones_like(cents)
+
+    # Circular mean modulo 100 cents gives singer's natural deviation from A4=440 Hz in [-50, +50]c.
+    angles = (2.0 * math.pi) * (np.mod(cents, 100.0) / 100.0)
+    mean_sin = float(np.sum(weights * np.sin(angles)))
+    mean_cos = float(np.sum(weights * np.cos(angles)))
+    if math.hypot(mean_sin, mean_cos) < 1e-9:
+        tuning_cents = 0.0
+    else:
+        raw_angle = math.atan2(mean_sin, mean_cos)
+        tuning_cents = (raw_angle / (2.0 * math.pi)) * 100.0
+        # Map cleanly into [-50.0, +50.0]
+        if tuning_cents > 50.0:
+            tuning_cents -= 100.0
+        elif tuning_cents < -50.0:
+            tuning_cents += 100.0
+    tuning_cents = round(max(-50.0, min(50.0, tuning_cents)), 1)
+
+    # Align to singer's own tonal center before building 12-bin soft pitch-class histogram.
+    aligned_pc_cents = np.mod(cents - tuning_cents, 1200.0)
+    sigma_c = 22.0
+    hist = np.zeros(12, dtype=np.float64)
+    for pc in range(12):
+        center = pc * 100.0
+        diff = np.abs(aligned_pc_cents - center)
+        wrapped_diff = np.minimum(diff, 1200.0 - diff)
+        hist[pc] = float(np.sum(weights * np.exp(-0.5 * (wrapped_diff / sigma_c) ** 2)))
+
+    detected_key, detected_scale = _match_profile_ks(hist)
+    return detected_key, detected_scale, tuning_cents

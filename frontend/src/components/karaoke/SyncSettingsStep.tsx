@@ -2,18 +2,22 @@ import { Activity, Loader2, Play, Sparkles, Square } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
 import type { RecordingResult } from "../../hooks/useWavRecorder";
-import type { KaraokeTrackInfo } from "../../types";
+import type { KaraokeTrackInfo, VocalStyle } from "../../types";
 import { detectBeepCalibrationOffsetMs, findLoudestWindowStartSec } from "../../utils/audioSync";
+import { FineTuneDisclosure, VOCAL_STYLE_PRESETS, VocalStylePicker } from "./StudioControls";
 
 interface SyncSettingsStepProps {
   track: KaraokeTrackInfo;
   recording: RecordingResult;
+  isActive?: boolean;
   latencyOffsetMs: number;
+  vocalStyle: VocalStyle;
   correctionStrength: number;
   reverbAmount: number;
   vocalGainDb: number;
   onChangeParams: (next: {
     latencyOffsetMs?: number;
+    vocalStyle?: VocalStyle;
     correctionStrength?: number;
     reverbAmount?: number;
     vocalGainDb?: number;
@@ -23,16 +27,12 @@ interface SyncSettingsStepProps {
   t: Record<string, string>;
 }
 
-const PRESETS = [
-  { key: "presetSubtle", value: 0.5 },
-  { key: "presetNatural", value: 0.7 },
-  { key: "presetPolished", value: 0.85 },
-] as const;
-
 export function SyncSettingsStep({
   track,
   recording,
+  isActive = true,
   latencyOffsetMs,
+  vocalStyle,
   correctionStrength,
   reverbAmount,
   vocalGainDb,
@@ -57,13 +57,18 @@ export function SyncSettingsStep({
 
   useEffect(() => {
     if (!waveContainerRef.current) return undefined;
-    const style = getComputedStyle(document.documentElement);
+    const readPalette = () => {
+      const style = getComputedStyle(document.documentElement);
+      return {
+        waveColor: style.getPropertyValue("--waveform-base").trim() || "#484d5b",
+        progressColor: style.getPropertyValue("--waveform-progress").trim() || "#e68e5c",
+        cursorColor: style.getPropertyValue("--ink-primary").trim() || "#f4f2ee",
+      };
+    };
     const ws = WaveSurfer.create({
       container: waveContainerRef.current,
       height: 76,
-      waveColor: style.getPropertyValue("--waveform-base").trim() || "#444854",
-      progressColor: style.getPropertyValue("--waveform-progress").trim() || "#e38b5b",
-      cursorColor: style.getPropertyValue("--ink-primary").trim() || "#f3f2ef",
+      ...readPalette(),
       barWidth: 2,
       barGap: 2,
       barRadius: 2,
@@ -71,7 +76,14 @@ export function SyncSettingsStep({
       url: recording.objectUrl,
     });
     waveSurferRef.current = ws;
+
+    const observer = new MutationObserver(() => {
+      ws.setOptions(readPalette());
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+
     return () => {
+      observer.disconnect();
       ws.destroy();
       waveSurferRef.current = null;
     };
@@ -97,7 +109,6 @@ export function SyncSettingsStep({
   const calCtxRef = useRef<AudioContext | null>(null);
   const calNodeRef = useRef<AudioWorkletNode | null>(null);
   const calTimerRef = useRef<number | null>(null);
-
   const calGenRef = useRef(0);
 
   const stopCalibration = useCallback(() => {
@@ -128,6 +139,13 @@ export function SyncSettingsStep({
       stopCalibration();
     };
   }, [stopCalibration, stopPreview]);
+
+  useEffect(() => {
+    if (!isActive) {
+      stopPreview();
+      stopCalibration();
+    }
+  }, [isActive, stopCalibration, stopPreview]);
 
   useEffect(() => {
     beatBufRef.current = null;
@@ -172,9 +190,7 @@ export function SyncSettingsStep({
     previewCtxRef.current = ctx;
     try {
       const { beat, vocal } = await ensureBuffers(ctx);
-      if (previewCtxRef.current !== ctx) {
-        return;
-      }
+      if (previewCtxRef.current !== ctx) return;
 
       const loopDur = Math.min(10.0, Math.min(beat.duration, vocal.duration));
       const loopStart = Math.max(
@@ -328,22 +344,32 @@ export function SyncSettingsStep({
     }
   };
 
+  const handleResetPreset = () => {
+    const preset = VOCAL_STYLE_PRESETS.find((p) => p.id === vocalStyle) ?? VOCAL_STYLE_PRESETS[0];
+    onChangeParams({
+      correctionStrength: preset.defaultStrength,
+      reverbAmount: preset.defaultReverb,
+      vocalGainDb: 0,
+    });
+  };
+
   return (
-    <div className="space-y-5">
-      <section className="vs-card p-5 space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+    <section className="vs-card p-6 sm:p-7 space-y-6">
+      {/* Section 1: Timing & Sync */}
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div>
-            <h2 className="text-base font-semibold tracking-tight">{t.karaokeStepSync}</h2>
-            <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
-              {track.title} · {recording.durationSec.toFixed(1)}s raw vocal
+            <h2 className="text-base sm:text-lg font-semibold">{t.timingSyncHeading}</h2>
+            <p className="text-xs font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
+              {track.title} · {recording.durationSec.toFixed(1)}s vocal take
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={calibrating}
               onClick={() => void handleBeepCalibration()}
-              className="vs-btn-secondary px-3.5 py-2 text-xs font-medium inline-flex items-center gap-1.5"
+              className="vs-btn-secondary px-3.5 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
             >
               {calibrating ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Activity className="w-3.5 h-3.5" />}
               {t.beepCalibrateBtn}
@@ -352,7 +378,7 @@ export function SyncSettingsStep({
               type="button"
               disabled={loadingBuffers}
               onClick={() => void handleTogglePreview()}
-              className="vs-btn-secondary px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5"
+              className="vs-btn-secondary px-4 py-2 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             >
               {isPreviewing ? <Square className="w-3.5 h-3.5 fill-current" /> : <Play className="w-3.5 h-3.5" />}
               {isPreviewing ? t.stopPreviewBtn : t.loopPreviewBtn}
@@ -360,11 +386,7 @@ export function SyncSettingsStep({
           </div>
         </div>
 
-        <div
-          ref={waveContainerRef}
-          className="w-full px-3 py-2 rounded-xl"
-          style={{ backgroundColor: "var(--surface-soft)", border: "1px solid var(--border-hairline)" }}
-        />
+        <div ref={waveContainerRef} className="vs-well px-3.5 py-2.5" />
 
         {calibrationNote && (
           <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
@@ -372,12 +394,12 @@ export function SyncSettingsStep({
           </p>
         )}
 
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <div className="flex items-center justify-between text-xs">
             <label htmlFor="karaoke-latency" className="font-medium" style={{ color: "var(--ink-secondary)" }}>
               {t.latencyOffsetLabel}
             </label>
-            <span className="font-semibold tabular-nums">
+            <span className="font-mono font-semibold tabular-nums">
               {latencyOffsetMs > 0 ? `+${latencyOffsetMs}` : latencyOffsetMs} ms
             </span>
           </div>
@@ -392,90 +414,42 @@ export function SyncSettingsStep({
               if (isPreviewing) stopPreview();
               onChangeParams({ latencyOffsetMs: Number(e.target.value) });
             }}
-            className="w-full"
+            className="vs-range"
           />
-          <div className="flex justify-between text-[11px] tabular-nums" style={{ color: "var(--ink-muted)" }}>
+          <div className="flex justify-between text-[11px] font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
             <span>-250 ms (earlier)</span>
             <span>0 ms</span>
             <span>+250 ms (later)</span>
           </div>
         </div>
+      </div>
 
-        <div
-          className="pt-4 border-t space-y-4"
-          style={{ borderColor: "var(--border-hairline)" }}
-        >
-          <div className="space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
-                {t.tuningStrengthLabel}
-              </span>
-              <span className="font-semibold tabular-nums">{Math.round(correctionStrength * 100)}%</span>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {PRESETS.map((preset) => {
-                const active = Math.abs(correctionStrength - preset.value) < 0.01;
-                return (
-                  <button
-                    key={preset.key}
-                    type="button"
-                    onClick={() => onChangeParams({ correctionStrength: preset.value })}
-                    className="px-3 py-2 rounded-full text-xs font-medium transition-colors"
-                    style={{
-                      backgroundColor: active ? "var(--accent)" : "var(--surface-soft)",
-                      color: active ? "var(--accent-ink)" : "var(--ink-primary)",
-                      border: `1px solid ${active ? "var(--accent)" : "var(--border-hairline)"}`,
-                    }}
-                  >
-                    {t[preset.key]}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+      {/* Section 2: Vocal Finish & Progressive Disclosure */}
+      <div className="border-t pt-6 space-y-5" style={{ borderColor: "var(--border-hairline)" }}>
+        <VocalStylePicker
+          value={vocalStyle}
+          onSelect={(preset) =>
+            onChangeParams({
+              vocalStyle: preset.id,
+              correctionStrength: preset.defaultStrength,
+              reverbAmount: preset.defaultReverb,
+            })
+          }
+          t={t}
+        />
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <label htmlFor="karaoke-reverb" style={{ color: "var(--ink-secondary)" }}>
-                  {t.reverbAmountLabel}
-                </label>
-                <span className="font-semibold tabular-nums">{Math.round(reverbAmount * 100)}%</span>
-              </div>
-              <input
-                id="karaoke-reverb"
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={reverbAmount}
-                onChange={(e) => onChangeParams({ reverbAmount: Number(e.target.value) })}
-                className="w-full"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <label htmlFor="karaoke-gain" style={{ color: "var(--ink-secondary)" }}>
-                  {t.vocalTrimLabel}
-                </label>
-                <span className="font-semibold tabular-nums">
-                  {vocalGainDb > 0 ? `+${vocalGainDb.toFixed(1)}` : vocalGainDb.toFixed(1)} dB
-                </span>
-              </div>
-              <input
-                id="karaoke-gain"
-                type="range"
-                min={-6}
-                max={6}
-                step={0.5}
-                value={vocalGainDb}
-                onChange={(e) => onChangeParams({ vocalGainDb: Number(e.target.value) })}
-                className="w-full"
-              />
-            </div>
-          </div>
-        </div>
+        <FineTuneDisclosure
+          idPrefix="karaoke"
+          vocalStyle={vocalStyle}
+          correctionStrength={correctionStrength}
+          reverbAmount={reverbAmount}
+          vocalGainDb={vocalGainDb}
+          onChangeCorrection={(val) => onChangeParams({ correctionStrength: val })}
+          onChangeReverb={(val) => onChangeParams({ reverbAmount: val })}
+          onChangeGainDb={(val) => onChangeParams({ vocalGainDb: val })}
+          onResetPreset={handleResetPreset}
+          t={t}
+        />
 
         {error && (
           <p role="alert" className="text-xs font-medium" style={{ color: "var(--danger)" }}>
@@ -491,13 +465,13 @@ export function SyncSettingsStep({
               stopPreview();
               onProcess();
             }}
-            className="vs-btn-primary px-6 py-2.5 text-sm inline-flex items-center gap-2"
+            className="vs-btn-primary px-6 py-2.5 text-sm inline-flex items-center gap-2 cursor-pointer"
           >
             {submitting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
             {t.processStudioBtn}
           </button>
         </div>
-      </section>
-    </div>
+      </div>
+    </section>
   );
 }

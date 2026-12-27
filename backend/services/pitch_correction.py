@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
@@ -36,7 +37,7 @@ CONTEXT_PAD_SEC = 0.120
 CROSSFADE_SEC = 0.030  # Within 25-35 ms transparent transition window
 
 ShifterBackendPref = Literal["rubberband", "parselmouth", "auto"]
-F0BackendPref = Literal["auto", "torchfcpe", "pyin"]
+F0BackendPref = Literal["auto", "swiftf0", "torchfcpe", "pyin"]
 
 
 @dataclass(frozen=True)
@@ -80,11 +81,19 @@ def _hz_to_midi_cents(f0_hz: np.ndarray | float) -> np.ndarray:
 def _resample_1d(audio: np.ndarray, orig_sr: int, target_sr: int) -> np.ndarray:
     if orig_sr == target_sr or audio.shape[0] == 0:
         return np.asarray(audio, dtype=np.float32)
-    gcd = math.gcd(orig_sr, target_sr)
-    return np.ascontiguousarray(
-        resample_poly(audio, target_sr // gcd, orig_sr // gcd),
-        dtype=np.float32,
-    )
+    try:
+        import soxr
+
+        return np.ascontiguousarray(
+            soxr.resample(audio, orig_sr, target_sr, quality="VHQ"),
+            dtype=np.float32,
+        )
+    except (ImportError, RuntimeError, ValueError):
+        gcd = math.gcd(orig_sr, target_sr)
+        return np.ascontiguousarray(
+            resample_poly(audio, target_sr // gcd, orig_sr // gcd),
+            dtype=np.float32,
+        )
 
 
 def _compute_frame_rms_10ms(mono: np.ndarray, sample_rate: int, n_frames: int) -> np.ndarray:
@@ -143,6 +152,67 @@ def _apply_unvoiced_consonant_guard(
         if zcr > 0.24 and hf_ratio > 1.8 or hf_ratio > 3.5:
             guarded[idx] = False
     return guarded
+
+
+@lru_cache(maxsize=1)
+def _get_swiftf0_detector() -> object:
+    from swift_f0 import SwiftF0
+
+    # spin=False lets the ONNX thread pool sleep between requests on a shared server.
+    return SwiftF0(spin=False)
+
+
+def _try_swiftf0_f0(
+    mono: np.ndarray,
+    sample_rate: int,
+    n_frames: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    try:
+        from swift_f0 import SwiftF0
+    except ImportError:
+        return None
+
+    if mono.shape[0] < 16 or n_frames <= 0:
+        return None
+    peak = float(np.max(np.abs(mono)))
+    if peak < 1e-6:
+        return np.full(n_frames, np.nan, dtype=np.float64), np.zeros(n_frames, dtype=bool)
+
+    try:
+        detector = _get_swiftf0_detector()
+        assert isinstance(detector, SwiftF0)
+        # SwiftF0 zeros confidence where frame peak < SILENCE_PEAK (1e-3); scale quiet mics up
+        # on a working copy while preserving original frame_rms for downstream consonant/silence gating.
+        work = (mono * (0.5 / peak)).astype(np.float32) if peak < 0.05 else mono
+        res = detector.detect(work, sample_rate, fmin=F0_MIN_HZ, fmax=F0_MAX_HZ)
+        if res.timestamps.size == 0:
+            return np.full(n_frames, np.nan, dtype=np.float64), np.zeros(n_frames, dtype=bool)
+
+        t_grid = np.arange(n_frames, dtype=np.float64) * HOP_SEC
+        conf_10ms = np.interp(t_grid, res.timestamps, res.confidence, left=0.0, right=0.0)
+        native_valid = (
+            np.isfinite(res.pitch_hz)
+            & (res.confidence >= 0.50)
+            & (res.pitch_hz >= F0_MIN_HZ)
+            & (res.pitch_hz <= F0_MAX_HZ)
+        )
+        if not np.any(native_valid):
+            return np.full(n_frames, np.nan, dtype=np.float64), np.zeros(n_frames, dtype=bool)
+
+        # Require both interpolated confidence and interpolated native validity so NaN/out-of-range
+        # frames never get fabricated pitches bridged across them.
+        valid_10ms = np.interp(t_grid, res.timestamps, native_valid.astype(np.float64), left=0.0, right=0.0)
+        voiced = (conf_10ms >= 0.50) & (valid_10ms >= 0.99)
+
+        log_f0_valid = np.log2(res.pitch_hz[native_valid])
+        t_valid = res.timestamps[native_valid]
+        interp_log_f0 = np.interp(t_grid, t_valid, log_f0_valid, left=log_f0_valid[0], right=log_f0_valid[-1])
+        f0_hz = np.clip(np.power(2.0, interp_log_f0), F0_MIN_HZ, F0_MAX_HZ)
+        f0_out = np.where(voiced, f0_hz, np.nan)
+        return f0_out, voiced
+    except (RuntimeError, ValueError, OSError, TypeError) as exc:
+        logger.debug("swift-f0 inference failed (%s); falling back", exc)
+        return None
 
 
 def _try_torchfcpe_f0(
@@ -238,17 +308,33 @@ def extract_f0_10ms(
         return np.full(n_frames, np.nan, dtype=np.float64), np.zeros(n_frames, dtype=bool), "silence"
 
     backend_used = "pyin"
-    f0_hz: np.ndarray
-    voiced: np.ndarray
-    if f0_backend in ("auto", "torchfcpe"):
-        fcpe_res = _try_torchfcpe_f0(mono, sample_rate, n_frames)
-        if fcpe_res is not None:
-            f0_hz, voiced = fcpe_res
+    f0_hz: np.ndarray | None = None
+    voiced: np.ndarray | None = None
+
+    if f0_backend == "swiftf0":
+        res = _try_swiftf0_f0(mono, sample_rate, n_frames)
+        if res is not None:
+            f0_hz, voiced = res
+            backend_used = "swiftf0"
+    elif f0_backend == "torchfcpe":
+        res = _try_torchfcpe_f0(mono, sample_rate, n_frames)
+        if res is not None:
+            f0_hz, voiced = res
             backend_used = "torchfcpe"
+    elif f0_backend == "auto":
+        swift_res = _try_swiftf0_f0(mono, sample_rate, n_frames)
+        if swift_res is not None:
+            f0_hz, voiced = swift_res
+            backend_used = "swiftf0"
         else:
-            f0_hz, voiced = _extract_pyin_f0(mono, sample_rate, n_frames)
-    else:
+            fcpe_res = _try_torchfcpe_f0(mono, sample_rate, n_frames)
+            if fcpe_res is not None:
+                f0_hz, voiced = fcpe_res
+                backend_used = "torchfcpe"
+
+    if f0_hz is None or voiced is None:
         f0_hz, voiced = _extract_pyin_f0(mono, sample_rate, n_frames)
+        backend_used = "pyin"
 
     voiced = _apply_unvoiced_consonant_guard(mono, sample_rate, voiced, frame_rms)
     f0_hz = np.where(voiced, f0_hz, np.nan)
@@ -390,10 +476,12 @@ def _shift_segment_rubberband(
     rb_bin = shutil.which("rubberband")
 
     if rb_bin is not None:
+        peak = float(np.max(np.abs(segment_audio))) if segment_audio.size else 0.0
+        headroom = (0.5 / peak) if (math.isfinite(peak) and peak > 0.5) else 1.0
         with tempfile.TemporaryDirectory() as tmpdir:
             in_wav = Path(tmpdir) / "in.wav"
             out_wav = Path(tmpdir) / "out.wav"
-            sf.write(str(in_wav), segment_audio, sample_rate, subtype="FLOAT")
+            sf.write(str(in_wav), (segment_audio * headroom).astype(np.float32), sample_rate, subtype="FLOAT")
 
             # Try R3 finer engine (-3) + formant preservation (-F); fall back to -F for Rubber Band v2.
             for flags in (["-q", "-3", "-F"], ["-q", "-F"]):
@@ -401,7 +489,10 @@ def _shift_segment_rubberband(
                 proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=60)
                 if proc.returncode == 0 and out_wav.is_file():
                     shifted, _ = sf.read(str(out_wav), dtype="float32")
-                    return _fit_exact_length(np.asarray(shifted, dtype=np.float32), n_samples)
+                    shifted_arr = np.asarray(shifted, dtype=np.float32)
+                    if headroom < 1.0:
+                        shifted_arr = shifted_arr / headroom
+                    return _fit_exact_length(shifted_arr, n_samples)
 
     try:
         import pyrubberband as pyrb
@@ -504,6 +595,142 @@ def _cosine_ramp(length: int, rising: bool) -> np.ndarray:
     return (curve if rising else 1.0 - curve).astype(np.float32)
 
 
+def _build_pitchmap_and_blend_mask(
+    n_samples: int,
+    sample_rate: int,
+    shift_jobs: list[tuple[int, int, float]],
+    pad_lead: int,
+) -> tuple[list[tuple[int, float]], np.ndarray]:
+    """Build strictly increasing (sample_idx, semitones) pitchmap entries and dry/wet blend mask.
+
+    INVARIANT: Every note body holds one constant shift value so vibrato, attack scoop,
+    and release stay intact; transitions use 30 ms cosine ramps; unshifted/unvoiced regions
+    have blend_w == 0.0 so consonants pass through bit-exact.
+    """
+    fade_full = max(1, round(CROSSFADE_SEC * sample_rate))
+    step_5ms = max(1, round(0.005 * sample_rate))
+    pts: dict[int, float] = {0: 0.0}
+
+    def add_pt(pos: int, semi: float) -> None:
+        clamped = max(0, min(n_samples + pad_lead, pos))
+        pts[clamped] = semi
+
+    blend_w = np.zeros(n_samples, dtype=np.float32)
+
+    for i, (s_idx, e_idx, shift_cents) in enumerate(shift_jobs):
+        semi = shift_cents / 100.0
+        prev_job = shift_jobs[i - 1] if i > 0 else None
+        next_job = shift_jobs[i + 1] if i + 1 < len(shift_jobs) else None
+
+        gap_prev = (s_idx - prev_job[1]) if prev_job is not None else fade_full + 1
+        gap_next = (next_job[0] - e_idx) if next_job is not None else fade_full + 1
+        adj_prev = prev_job is not None and gap_prev <= fade_full
+        adj_next = next_job is not None and gap_next <= fade_full
+        touch_prev = prev_job is not None and gap_prev <= 0
+        touch_next = next_job is not None and gap_next <= 0
+
+        if adj_prev and prev_job is not None:
+            prev_semi = prev_job[2] / 100.0
+            r_start = max(prev_job[0] + fade_full // 2, s_idx - fade_full // 2) if prev_job[1] - prev_job[0] > fade_full else prev_job[1]
+            r_end = min(e_idx, s_idx + fade_full // 2)
+            if r_end <= r_start:
+                r_start = max(prev_job[0], s_idx - fade_full // 4)
+                r_end = min(e_idx, s_idx + fade_full // 4)
+            steps = max(2, math.ceil((r_end - r_start) / step_5ms))
+            for k in range(steps + 1):
+                frac = k / steps
+                ease = 0.5 * (1.0 - math.cos(math.pi * frac))
+                add_pt(pad_lead + round(r_start + frac * (r_end - r_start)), prev_semi + ease * (semi - prev_semi))
+        else:
+            r_start = max(0, s_idx - fade_full // 2)
+            add_pt(pad_lead + r_start, semi)
+            add_pt(pad_lead + s_idx, semi)
+
+        # Anchor interior endpoints only when an adjacent cosine ramp does not span across them.
+        if not adj_next:
+            add_pt(pad_lead + e_idx, semi)
+            r_end = min(n_samples, e_idx + fade_full // 2)
+            add_pt(pad_lead + r_end, semi)
+            reset_pos = r_end + fade_full
+            next_guard = (next_job[0] - fade_full) if next_job is not None else n_samples
+            if reset_pos < next_guard:
+                add_pt(pad_lead + reset_pos, 0.0)
+
+        seg_len = e_idx - s_idx
+        if seg_len > 0:
+            env = np.ones(seg_len, dtype=np.float32)
+            # Only omit edge crossfades when segments physically touch (gap <= 0); any positive gap
+            # gets a cosine fade so brief unvoiced consonants never suffer a 1-sample step click.
+            fi = 0 if touch_prev else min(fade_full, seg_len // 2)
+            fo = 0 if touch_next else min(fade_full, seg_len // 2)
+            if fi > 0:
+                env[:fi] = _cosine_ramp(fi, rising=True)
+            if fo > 0:
+                env[seg_len - fo :] = np.minimum(env[seg_len - fo :], _cosine_ramp(fo, rising=False))
+            blend_w[s_idx:e_idx] = np.maximum(blend_w[s_idx:e_idx], env)
+
+    entries = sorted(pts.items(), key=lambda pair: pair[0])
+    return entries, blend_w
+
+
+def _shift_track_rubberband_pitchmap(
+    mono: np.ndarray,
+    sample_rate: int,
+    shift_jobs: list[tuple[int, int, float]],
+) -> np.ndarray | None:
+    """Shift all voiced notes in one Rubber Band R3 --pitchmap pass with bit-exact dry bypass."""
+    rb_bin = shutil.which("rubberband")
+    if rb_bin is None or mono.shape[0] == 0 or not shift_jobs:
+        return None
+
+    n_samples = mono.shape[0]
+    pad_lead = round(0.05 * sample_rate)
+    pad_tail = round(0.05 * sample_rate)
+    padded = np.pad(mono, (pad_lead, pad_tail), mode="constant")
+    peak = float(np.max(np.abs(padded))) if padded.size else 0.0
+    headroom = (0.5 / peak) if (math.isfinite(peak) and peak > 0.5) else 1.0
+    entries, blend_w = _build_pitchmap_and_blend_mask(n_samples, sample_rate, shift_jobs, pad_lead)
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            in_wav = Path(tmpdir) / "in.wav"
+            out_wav = Path(tmpdir) / "out.wav"
+            pm_file = Path(tmpdir) / "pitchmap.txt"
+            sf.write(str(in_wav), (padded * headroom).astype(np.float32), sample_rate, subtype="FLOAT")
+            pm_file.write_text(
+                "\n".join(f"{idx} {semi:.6f}" for idx, semi in entries) + "\n",
+                encoding="utf-8",
+            )
+            cmd = [
+                rb_bin,
+                "-q",
+                "-3",
+                "-F",
+                "--pitchmap",
+                str(pm_file),
+                str(in_wav),
+                str(out_wav),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
+            if proc.returncode != 0 or not out_wav.is_file():
+                logger.debug("rubberband --pitchmap failed (%s); falling back to per-segment", proc.stderr[:240])
+                return None
+            shifted_raw, _ = sf.read(str(out_wav), dtype="float32")
+            shifted_arr = np.asarray(shifted_raw, dtype=np.float32)
+            if headroom < 1.0:
+                shifted_arr = shifted_arr / headroom
+            if shifted_arr.ndim > 1:
+                shifted_arr = np.mean(shifted_arr, axis=1)
+            if shifted_arr.shape[0] <= pad_lead:
+                return None
+            shifted_full = _fit_exact_length(shifted_arr[pad_lead:], n_samples)
+            out = shifted_full * blend_w + mono * (1.0 - blend_w)
+            return np.ascontiguousarray(out, dtype=np.float32)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        logger.debug("rubberband --pitchmap raised (%s); falling back to per-segment", exc)
+        return None
+
+
 def correct_vocal_pitch(
     vocal_mono: np.ndarray,
     sample_rate: int,
@@ -515,13 +742,18 @@ def correct_vocal_pitch(
     max_shift_cents: float = 180.0,
     shifter_backend: ShifterBackendPref = "rubberband",
     f0_backend: F0BackendPref = "auto",
+    precomputed_f0: tuple[np.ndarray, np.ndarray, str] | None = None,
 ) -> PitchCorrectionResult:
     """Run Stage B transparent note-based pitch correction preserving vibrato and consonants."""
     mono = np.ascontiguousarray(vocal_mono, dtype=np.float32)
     n_samples = mono.shape[0]
     hop_samples = max(1, round(HOP_SEC * sample_rate))
 
-    f0_hz, voiced_mask, f0_used = extract_f0_10ms(mono, sample_rate, f0_backend=f0_backend)
+    if precomputed_f0 is not None:
+        f0_hz, voiced_mask, f0_used = precomputed_f0
+    else:
+        f0_hz, voiced_mask, f0_used = extract_f0_10ms(mono, sample_rate, f0_backend=f0_backend)
+
     n_frames = voiced_mask.size
     frame_rms = _compute_frame_rms_10ms(mono, sample_rate, n_frames)
     segments = segment_voiced_notes(f0_hz, voiced_mask, frame_rms)
@@ -584,7 +816,24 @@ def correct_vocal_pitch(
             max_abs_shift_cents=0.0,
         )
 
-    # Accumulate shifted notes with smooth 30 ms cosine crossfades over untouched audio.
+    abs_shifts = [abs(job[2]) for job in shift_jobs]
+    if shifter_backend in ("rubberband", "auto"):
+        single_pass = _shift_track_rubberband_pitchmap(mono, sample_rate, shift_jobs)
+        if single_pass is not None:
+            return PitchCorrectionResult(
+                audio=single_pass,
+                notes=note_infos,
+                voiced_mask_10ms=voiced_mask,
+                f0_backend=f0_used,
+                shifter_backend="rubberband_r3",
+                notes_detected=len(note_infos),
+                notes_corrected=len(shift_jobs),
+                notes_deadband_skipped=deadband_skipped,
+                mean_abs_shift_cents=round(float(np.mean(abs_shifts)), 2),
+                max_abs_shift_cents=round(float(np.max(abs_shifts)), 2),
+            )
+
+    # Fallback: accumulate shifted notes with smooth 30 ms cosine crossfades over untouched audio.
     shifted_num = np.zeros(n_samples, dtype=np.float32)
     weight_den = np.zeros(n_samples, dtype=np.float32)
     pad_ctx = round(CONTEXT_PAD_SEC * sample_rate)
@@ -630,7 +879,6 @@ def correct_vocal_pitch(
     total_w = np.maximum(weight_den + orig_w, 1e-8)
     output = ((shifted_num + mono * orig_w) / total_w).astype(np.float32)
 
-    abs_shifts = [abs(job[2]) for job in shift_jobs]
     return PitchCorrectionResult(
         audio=np.ascontiguousarray(output, dtype=np.float32),
         notes=note_infos,
