@@ -17,6 +17,16 @@ import type {
   VoiceSampleAnalysis,
 } from "../types";
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
@@ -27,7 +37,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // keep statusText when response is not JSON
     }
-    throw new Error(detail || `HTTP ${res.status}`);
+    throw new ApiError(detail || `HTTP ${res.status}`, res.status);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -71,6 +81,7 @@ export const api = {
       autoEnhance?: boolean;
       vocalStyle?: VocalStyle;
       inputType?: EnhanceInputType;
+      signal?: AbortSignal;
     }
   ) => {
     const fd = new FormData();
@@ -84,6 +95,7 @@ export const api = {
     return request<{ project: ProjectSummary; job: JobStatus }>("/api/projects", {
       method: "POST",
       body: fd,
+      signal: opts?.signal,
     });
   },
 
@@ -94,6 +106,7 @@ export const api = {
       autoEnhance?: boolean;
       vocalStyle?: VocalStyle;
       inputType?: EnhanceInputType;
+      signal?: AbortSignal;
     }
   ) =>
     request<{ project: ProjectSummary; job: JobStatus }>("/api/projects/youtube", {
@@ -110,6 +123,7 @@ export const api = {
             }
           : {}),
       }),
+      signal: opts?.signal,
     }),
 
   getProject: (id: string) => request<ProjectDetail>(`/api/projects/${id}`),
@@ -219,35 +233,51 @@ export const api = {
       method: "DELETE",
     }),
 
-  prepareKaraokeTrack: (opts: { youtubeUrl?: string; file?: File }) => {
+  prepareKaraokeTrack: (opts: { youtubeUrl?: string; file?: File; signal?: AbortSignal }) => {
     if (opts.file) {
       const fd = new FormData();
       fd.append("file", opts.file);
       return request<KaraokeTrackInfo>("/api/tracks/prepare", {
         method: "POST",
         body: fd,
+        signal: opts.signal,
       });
     }
     return request<KaraokeTrackInfo>("/api/tracks/prepare", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ youtube_url: (opts.youtubeUrl ?? "").trim() }),
+      signal: opts.signal,
     });
   },
 
-  processKaraokeJob: (formData: FormData) =>
+  processKaraokeJob: (formData: FormData, signal?: AbortSignal) =>
     request<KaraokeJobSubmitResponse>("/api/jobs/process", {
       method: "POST",
       body: formData,
+      signal,
     }),
 
-  enhanceExistingFile: (formData: FormData) =>
+  enhanceExistingFile: (formData: FormData, signal?: AbortSignal) =>
     request<KaraokeJobSubmitResponse>("/api/jobs/enhance-file", {
       method: "POST",
       body: formData,
+      signal,
     }),
 
+  listJobs: (opts?: { activeOnly?: boolean; projectId?: string; limit?: number }) => {
+    const params = new URLSearchParams();
+    if (opts?.activeOnly !== undefined) params.set("active_only", String(opts.activeOnly));
+    if (opts?.projectId) params.set("project_id", opts.projectId);
+    if (opts?.limit !== undefined) params.set("limit", String(opts.limit));
+    const qs = params.toString();
+    return request<JobStatus[]>(`/api/jobs${qs ? `?${qs}` : ""}`);
+  },
+
   getJobStatus: (jobId: string) => request<JobStatus>(`/api/jobs/${jobId}`),
+
+  cancelJob: (jobId: string) =>
+    request<JobStatus>(`/api/jobs/${jobId}/cancel`, { method: "POST" }),
 };
 
 export function subscribeToJob(
@@ -260,10 +290,11 @@ export function subscribeToJob(
     try {
       const parsed = JSON.parse(evt.data) as JobStatus;
       onEvent(parsed);
-      if (parsed.status === "done" || parsed.status === "error") {
+      if (parsed.status === "done" || parsed.status === "error" || parsed.status === "cancelled") {
         es.close();
       }
     } catch (e) {
+      es.close();
       onError?.(e instanceof Error ? e : new Error("Invalid SSE event"));
     }
   };

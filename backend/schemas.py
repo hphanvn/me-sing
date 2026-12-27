@@ -20,7 +20,7 @@ JobType = Literal[
     "karaoke_enhance",
     "enhance_file",
 ]
-JobStatus = Literal["queued", "running", "done", "error"]
+JobStatus = Literal["queued", "running", "done", "error", "cancelled"]
 JobStage = Literal[
     "queued",
     "downloading",
@@ -35,6 +35,7 @@ JobStage = Literal[
     "exporting",
     "done",
     "error",
+    "cancelled",
 ]
 ScaleMode = Literal["major", "minor"]
 EnhanceInputType = Literal["auto", "vocal_only", "mixed_with_music"]
@@ -184,6 +185,7 @@ class ProjectOut(BaseModel):
     vocals_audio_url: str | None = None
     instrumental_audio_url: str | None = None
     latest_render: RenderOut | None = None
+    active_job: JobOut | None = None
     created_at: str
 
 
@@ -221,6 +223,8 @@ class JobOut(BaseModel):
     stage: JobStage
     progress: float = Field(ge=0.0, le=1.0)
     message: str
+    title: str | None = None
+    auto_enhance: bool = False
     result: dict[str, Any] | None = None
     error_message: str | None = None
     created_at: str

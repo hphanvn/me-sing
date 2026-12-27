@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 
 from backend.audio import validate_youtube_url
 from backend.config import get_settings
@@ -30,7 +31,7 @@ from backend.services import (
     run_karaoke_enhancement_pipeline,
     run_single_file_enhancement_pipeline,
 )
-from backend.workers import JobReporter, get_job_runner
+from backend.workers import JobCancelledError, JobReporter, get_job_runner
 
 router = APIRouter(prefix="/api", tags=["karaoke"])
 
@@ -114,7 +115,7 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB safety ceiling
 
 
 @router.post("/tracks/prepare", response_model=TrackPrepareOut)
-async def prepare_track(request: Request) -> TrackPrepareOut:
+async def prepare_track(request: Request) -> TrackPrepareOut | Response:
     """Ingest a YouTube karaoke URL or uploaded beat file into a cached 48 kHz 24-bit WAV."""
     settings = get_settings()
     tracks_root = settings.karaoke_tracks_dir
@@ -157,6 +158,9 @@ async def prepare_track(request: Request) -> TrackPrepareOut:
     if not youtube_url and upload_bytes is None:
         raise HTTPException(status_code=400, detail="Provide a YouTube karaoke URL or upload a backing track.")
 
+    if await request.is_disconnected():
+        return Response(status_code=499)
+
     try:
         if youtube_url:
             _, video_id = validate_youtube_url(youtube_url)
@@ -175,6 +179,9 @@ async def prepare_track(request: Request) -> TrackPrepareOut:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=502 if youtube_url else 500, detail=str(exc)) from exc
+
+    if await request.is_disconnected():
+        return Response(status_code=499)
 
     return await _upsert_and_return_track(
         track_id=prepared.track_id,
@@ -283,6 +290,7 @@ async def _stream_upload_to_staging(upload: UploadFile, ext: str, label: str) ->
 
 @router.post("/jobs/process", response_model=KaraokeJobSubmitOut, status_code=202)
 async def submit_karaoke_job(
+    request: Request,
     track_id: Annotated[str, Form()],
     raw_vocal: Annotated[UploadFile, File()],
     latency_offset_ms: Annotated[float, Form()] = 0.0,
@@ -322,52 +330,73 @@ async def submit_karaoke_job(
         upload_ext = ".wav"
 
     staged_path = await _stream_upload_to_staging(raw_vocal, upload_ext, "raw_vocal audio")
+    if await request.is_disconnected():
+        staged_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=499, detail="Client closed request")
 
     async def _run_pipeline(reporter: JobReporter) -> dict[str, Any]:
         # Save under the runner-assigned job_id directory
         job_id = reporter.job_id
         job_dir = settings.karaoke_jobs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
+
+        async def _rollback_job_dir() -> None:
+            shutil.rmtree(job_dir, ignore_errors=True)
+
+        reporter.add_cancel_rollback(_rollback_job_dir)
         vocal_path = job_dir / f"raw_vocal{upload_ext}"
         try:
-            staged_path.replace(vocal_path)
-        finally:
-            staged_path.unlink(missing_ok=True)
-
-        loop = asyncio.get_running_loop()
-
-        def _on_progress(stage: JobStage, progress: float, message: str) -> None:
-            future = asyncio.run_coroutine_threadsafe(
-                reporter.update(stage, progress, message),
-                loop,
-            )
             try:
-                future.result(timeout=5.0)
-            except (TimeoutError, RuntimeError, OSError):
-                future.cancel()
+                staged_path.replace(vocal_path)
+            finally:
+                staged_path.unlink(missing_ok=True)
 
-        res = await asyncio.to_thread(
-            run_karaoke_enhancement_pipeline,
-            beat_path=beat_path,
-            vocal_path=vocal_path,
-            output_dir=job_dir,
-            key=key_used,
-            scale=scale_used,
-            tuning_offset_cents=tuning_cents,
-            latency_offset_ms=latency_offset_ms,
-            correction_strength=correction_strength,
-            reverb_amount=reverb_amount,
-            vocal_gain_db=vocal_gain_db,
-            vocal_style=parsed_style,
-            deadband_cents=settings.karaoke_deadband_cents,
-            max_shift_cents=settings.karaoke_max_shift_cents,
-            target_lufs=settings.karaoke_target_lufs,
-            sample_rate=settings.karaoke_sample_rate,
-            shifter_backend=settings.pitch_shifter_backend,
-            f0_backend=settings.f0_backend,
-            denoise_backend=settings.denoise_backend,
-            progress_cb=_on_progress,
-        )
+            loop = asyncio.get_running_loop()
+
+            def _on_progress(stage: JobStage, progress: float, message: str) -> None:
+                if reporter.is_cancelled:
+                    raise JobCancelledError("Cancelled by user")
+                future = asyncio.run_coroutine_threadsafe(
+                    reporter.update(stage, progress, message),
+                    loop,
+                )
+                try:
+                    future.result(timeout=5.0)
+                except JobCancelledError:
+                    raise
+                except (TimeoutError, RuntimeError, OSError):
+                    future.cancel()
+
+            res = await asyncio.to_thread(
+                run_karaoke_enhancement_pipeline,
+                beat_path=beat_path,
+                vocal_path=vocal_path,
+                output_dir=job_dir,
+                key=key_used,
+                scale=scale_used,
+                tuning_offset_cents=tuning_cents,
+                latency_offset_ms=latency_offset_ms,
+                correction_strength=correction_strength,
+                reverb_amount=reverb_amount,
+                vocal_gain_db=vocal_gain_db,
+                vocal_style=parsed_style,
+                deadband_cents=settings.karaoke_deadband_cents,
+                max_shift_cents=settings.karaoke_max_shift_cents,
+                target_lufs=settings.karaoke_target_lufs,
+                sample_rate=settings.karaoke_sample_rate,
+                shifter_backend=settings.pitch_shifter_backend,
+                f0_backend=settings.f0_backend,
+                denoise_backend=settings.denoise_backend,
+                progress_cb=_on_progress,
+            )
+            reporter.check_cancelled()
+        except (asyncio.CancelledError, JobCancelledError):
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        except Exception:
+            if reporter.is_cancelled:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            raise
         return {
             "track_id": track_id,
             "title": track_title,
@@ -406,8 +435,10 @@ async def submit_karaoke_job(
             coro_factory=_run_pipeline,
             initial_message="Queued for transparent vocal enhancement...",
             require_gpu_lock=True,
+            title=track_title,
+            on_cleanup=lambda p=staged_path: p.unlink(missing_ok=True),
         )
-    except Exception:
+    except BaseException:
         staged_path.unlink(missing_ok=True)
         raise
     return KaraokeJobSubmitOut(**job.model_dump(), job_id=job.id)
@@ -419,6 +450,7 @@ _KARAOKE_JOB_TYPES = {"karaoke_enhance", "enhance_file"}
 
 @router.post("/jobs/enhance-file", response_model=KaraokeJobSubmitOut, status_code=202)
 async def submit_enhance_file_job(
+    request: Request,
     file: Annotated[UploadFile, File()],
     input_type: Annotated[str, Form()] = "auto",
     key_override: Annotated[str | None, Form()] = None,
@@ -482,51 +514,72 @@ async def submit_enhance_file_job(
     runner = get_job_runner()
     title = Path(safe_name).stem.strip()[:120] or "Enhanced Recording"
     staged_path = await _stream_upload_to_staging(file, ext, "audio file")
+    if await request.is_disconnected():
+        staged_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=499, detail="Client closed request")
 
     async def _run_enhance(reporter: JobReporter) -> dict[str, Any]:
         job_id = reporter.job_id
         job_dir = settings.karaoke_jobs_dir / job_id
         job_dir.mkdir(parents=True, exist_ok=True)
+
+        async def _rollback_job_dir() -> None:
+            shutil.rmtree(job_dir, ignore_errors=True)
+
+        reporter.add_cancel_rollback(_rollback_job_dir)
         input_path = job_dir / f"upload{ext}"
         try:
-            staged_path.replace(input_path)
-        finally:
-            staged_path.unlink(missing_ok=True)
-
-        loop = asyncio.get_running_loop()
-
-        def _on_progress(stage: JobStage, progress: float, message: str) -> None:
-            future = asyncio.run_coroutine_threadsafe(
-                reporter.update(stage, progress, message),
-                loop,
-            )
             try:
-                future.result(timeout=5.0)
-            except (TimeoutError, RuntimeError, OSError):
-                future.cancel()
+                staged_path.replace(input_path)
+            finally:
+                staged_path.unlink(missing_ok=True)
 
-        res = await asyncio.to_thread(
-            run_single_file_enhancement_pipeline,
-            input_path=input_path,
-            output_dir=job_dir,
-            input_type=cast(EnhanceInputType, norm_input_type),
-            key_override=parsed_key,
-            scale_override=parsed_scale,
-            correction_strength=correction_strength,
-            reverb_amount=reverb_amount,
-            vocal_gain_db=vocal_gain_db,
-            vocal_style=parsed_style,
-            background_cleanup_strength=background_cleanup_strength,
-            deadband_cents=settings.karaoke_deadband_cents,
-            max_shift_cents=settings.karaoke_max_shift_cents,
-            target_lufs=settings.karaoke_target_lufs,
-            sample_rate=settings.karaoke_sample_rate,
-            shifter_backend=settings.pitch_shifter_backend,
-            f0_backend=settings.f0_backend,
-            denoise_backend=settings.denoise_backend,
-            mock_ai=settings.mock_ai,
-            progress_cb=_on_progress,
-        )
+            loop = asyncio.get_running_loop()
+
+            def _on_progress(stage: JobStage, progress: float, message: str) -> None:
+                if reporter.is_cancelled:
+                    raise JobCancelledError("Cancelled by user")
+                future = asyncio.run_coroutine_threadsafe(
+                    reporter.update(stage, progress, message),
+                    loop,
+                )
+                try:
+                    future.result(timeout=5.0)
+                except JobCancelledError:
+                    raise
+                except (TimeoutError, RuntimeError, OSError):
+                    future.cancel()
+
+            res = await asyncio.to_thread(
+                run_single_file_enhancement_pipeline,
+                input_path=input_path,
+                output_dir=job_dir,
+                input_type=cast(EnhanceInputType, norm_input_type),
+                key_override=parsed_key,
+                scale_override=parsed_scale,
+                correction_strength=correction_strength,
+                reverb_amount=reverb_amount,
+                vocal_gain_db=vocal_gain_db,
+                vocal_style=parsed_style,
+                background_cleanup_strength=background_cleanup_strength,
+                deadband_cents=settings.karaoke_deadband_cents,
+                max_shift_cents=settings.karaoke_max_shift_cents,
+                target_lufs=settings.karaoke_target_lufs,
+                sample_rate=settings.karaoke_sample_rate,
+                shifter_backend=settings.pitch_shifter_backend,
+                f0_backend=settings.f0_backend,
+                denoise_backend=settings.denoise_backend,
+                mock_ai=settings.mock_ai,
+                progress_cb=_on_progress,
+            )
+            reporter.check_cancelled()
+        except (asyncio.CancelledError, JobCancelledError):
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise
+        except Exception:
+            if reporter.is_cancelled:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            raise
         return {
             "track_id": f"file_{job_id}",
             "title": title,
@@ -569,8 +622,10 @@ async def submit_enhance_file_job(
             coro_factory=_run_enhance,
             initial_message="Queued for existing recording enhancement...",
             require_gpu_lock=True,
+            title=title,
+            on_cleanup=lambda p=staged_path: p.unlink(missing_ok=True),
         )
-    except Exception:
+    except BaseException:
         staged_path.unlink(missing_ok=True)
         raise
     return KaraokeJobSubmitOut(**job.model_dump(), job_id=job.id)

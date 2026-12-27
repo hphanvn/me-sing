@@ -1,28 +1,43 @@
 import { AudioWaveform, Disc3, Languages, Mic2, Moon, Music, Sun } from "lucide-react";
-import { useEffect, useState } from "react";
-import { BrowserRouter, NavLink, Navigate, Route, Routes } from "react-router-dom";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import {
+  NavLink,
+  Navigate,
+  Outlet,
+  RouterProvider,
+  createBrowserRouter,
+} from "react-router-dom";
 import { PlayerProvider, useAudioPlayer } from "./audio";
+import { ActiveJobsBanner } from "./components/ActiveJobsBanner";
 import { GlobalPlayerDock } from "./components/GlobalPlayerDock";
+import { LeaveProcessingModal } from "./components/LeaveProcessingModal";
 import type { Lang } from "./i18n";
 import { STRINGS } from "./i18n";
+import { JobsProvider } from "./jobs";
 import { KaraokePage } from "./pages/KaraokePage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { StudioPage } from "./pages/StudioPage";
 import { VoicesPage } from "./pages/VoicesPage";
 
-function AppShell({
-  theme,
-  setTheme,
-  lang,
-  setLang,
-}: {
+interface UiContextValue {
   theme: "dark" | "light";
   setTheme: React.Dispatch<React.SetStateAction<"dark" | "light">>;
   lang: Lang;
   setLang: React.Dispatch<React.SetStateAction<Lang>>;
-}) {
+  t: Record<string, string>;
+}
+
+const UiContext = createContext<UiContextValue | null>(null);
+
+function useUi(): UiContextValue {
+  const ctx = useContext(UiContext);
+  if (!ctx) throw new Error("useUi must be used within UiContext");
+  return ctx;
+}
+
+function AppShell() {
+  const { theme, setTheme, lang, setLang, t } = useUi();
   const { currentTrack } = useAudioPlayer();
-  const t = STRINGS[lang];
 
   const navLinkClass = (isActive: boolean) =>
     `vs-press px-2.5 sm:px-3 py-1.5 rounded-full text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap ${
@@ -124,19 +139,60 @@ function AppShell({
           currentTrack ? "pb-32 sm:pb-28" : ""
         }`}
       >
-        <Routes>
-          <Route path="/" element={<Navigate to="/projects" replace />} />
-          <Route path="/projects" element={<ProjectsPage t={t} />} />
-          <Route path="/projects/:projectId" element={<StudioPage t={t} />} />
-          <Route path="/karaoke" element={<KaraokePage t={t} />} />
-          <Route path="/voices" element={<VoicesPage t={t} />} />
-        </Routes>
+        <ActiveJobsBanner t={t} />
+        <Outlet />
       </main>
 
       <GlobalPlayerDock t={t} />
+      <LeaveProcessingModal t={t} />
     </div>
   );
 }
+
+function RootLayout() {
+  return (
+    <PlayerProvider>
+      <JobsProvider>
+        <AppShell />
+      </JobsProvider>
+    </PlayerProvider>
+  );
+}
+
+function ProjectsRoute() {
+  const { t } = useUi();
+  return <ProjectsPage t={t} />;
+}
+
+function StudioRoute() {
+  const { t } = useUi();
+  return <StudioPage t={t} />;
+}
+
+function KaraokeRoute() {
+  const { t } = useUi();
+  return <KaraokePage t={t} />;
+}
+
+function VoicesRoute() {
+  const { t } = useUi();
+  return <VoicesPage t={t} />;
+}
+
+// Keep router instance at module scope so theme/language toggles never recreate it or reset blocker state.
+const router = createBrowserRouter([
+  {
+    path: "/",
+    element: <RootLayout />,
+    children: [
+      { index: true, element: <Navigate to="/projects" replace /> },
+      { path: "projects", element: <ProjectsRoute /> },
+      { path: "projects/:projectId", element: <StudioRoute /> },
+      { path: "karaoke", element: <KaraokeRoute /> },
+      { path: "voices", element: <VoicesRoute /> },
+    ],
+  },
+]);
 
 export function App() {
   const [theme, setTheme] = useState<"dark" | "light">(() => {
@@ -167,11 +223,14 @@ export function App() {
     localStorage.setItem("vs-lang", lang);
   }, [lang]);
 
+  const uiValue = useMemo<UiContextValue>(
+    () => ({ theme, setTheme, lang, setLang, t: STRINGS[lang] }),
+    [lang, theme]
+  );
+
   return (
-    <BrowserRouter>
-      <PlayerProvider>
-        <AppShell theme={theme} setTheme={setTheme} lang={lang} setLang={setLang} />
-      </PlayerProvider>
-    </BrowserRouter>
+    <UiContext.Provider value={uiValue}>
+      <RouterProvider router={router} />
+    </UiContext.Provider>
   );
 }

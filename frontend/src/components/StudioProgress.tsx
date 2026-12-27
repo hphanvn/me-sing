@@ -1,4 +1,4 @@
-import { AlertCircle, Check, CheckCircle2, X } from "lucide-react";
+import { AlertCircle, Check, CheckCircle2, X, XCircle } from "lucide-react";
 import type { ReactNode } from "react";
 import { useEffect, useRef, useState } from "react";
 import type { JobStage } from "../types";
@@ -11,11 +11,13 @@ export interface StageMilestone {
 export interface StudioProgressProps {
   /** Primary headline describing the current operation or stage. */
   stageTitle: string;
+  /** Optional item title shown in the kicker (e.g. song name). */
+  titlePrefix?: string;
   /** Optional secondary detail message shown below the progress bar. */
   subtitle?: string;
   /** Progress value in 0..1 (ignored visually when indeterminate is true). */
   progress?: number;
-  status?: "running" | "done" | "error";
+  status?: "running" | "done" | "error" | "cancelled";
   indeterminate?: boolean;
   /** Optional ordered milestones rendered as a connected stepper (desktop) and capsule track (mobile). */
   stages?: StageMilestone[];
@@ -23,6 +25,8 @@ export interface StudioProgressProps {
   /** Unique identifier used to reset the elapsed timer when a new job starts. */
   resetKey?: string;
   compact?: boolean;
+  onCancel?: () => void;
+  cancelling?: boolean;
   onDismiss?: () => void;
   actionSlot?: ReactNode;
   t?: Record<string, string>;
@@ -94,6 +98,7 @@ function LiveEqualizer() {
 
 export function StudioProgressBar({
   stageTitle,
+  titlePrefix,
   subtitle,
   progress = 0,
   status = "running",
@@ -102,13 +107,16 @@ export function StudioProgressBar({
   activeStageIdx = -1,
   resetKey = "default",
   compact = false,
+  onCancel,
+  cancelling = false,
   onDismiss,
   actionSlot,
   t,
 }: StudioProgressProps) {
   const isError = status === "error";
+  const isCancelled = status === "cancelled";
   const isDone = status === "done";
-  const isRunning = !isError && !isDone;
+  const isRunning = !isError && !isCancelled && !isDone;
   const { seconds: elapsedSec, hasStarted } = useElapsedSeconds(isRunning, resetKey);
 
   const clampedPct = Math.round(Math.max(0, Math.min(1, progress)) * 100);
@@ -130,7 +138,7 @@ export function StudioProgressBar({
   const savedErrorPct = lastRunningPct.key === resetKey ? lastRunningPct.pct : null;
   const displayPct = isDone
     ? 100
-    : isError
+    : isError || isCancelled
       ? savedErrorPct !== null && savedErrorPct < 100
         ? savedErrorPct
         : clampedPct > 0 && clampedPct < 100
@@ -139,15 +147,18 @@ export function StudioProgressBar({
       : clampedPct;
   const isIndeterminate = indeterminate && isRunning;
   const hideCap = isIndeterminate || displayPct < 4;
-  const showElapsed = !isError && (isRunning || hasStarted);
-  const showPercent = !isIndeterminate && !isError;
+  const showElapsed = !isError && !isCancelled && (isRunning || hasStarted);
+  const showPercent = !isIndeterminate && !isError && !isCancelled;
 
   const stepPrefix = t?.processingStepPrefix || "Step";
   const completeLabel = t?.progressCompleteLabel || "Complete";
+  const cancelledLabel = t?.processingCancelledTitle || "Cancelled";
   const workingLabel = t?.progressWorkingLabel || "Working";
   const queuedLabel = t?.stageQueued || "Queued";
   const nextLabel = t?.progressNextLabel || "Next";
   const closeLabel = t?.closeBtn || "Close";
+  const cancelLabel = t?.cancelBtn || "Cancel";
+  const cancellingLabel = t?.cancellingLabel || "Cancelling...";
   const stateDoneSr = t?.stageStateDone || "done";
   const stateFailedSr = t?.stageStateFailed || "failed";
 
@@ -173,17 +184,26 @@ export function StudioProgressBar({
 
   const rawKickerPrefix = isDone
     ? completeLabel
-    : isError
-      ? currentStage?.label || ""
-      : hasStages
-        ? hasResolvedStage
-          ? `${stepPrefix} ${stepNumber} / ${totalSteps}`
-          : queuedLabel
-        : workingLabel;
-  const kickerPrefix =
-    isRunning && rawKickerPrefix.trim().toLowerCase() === stageTitle.trim().toLowerCase()
+    : isCancelled
+      ? cancelledLabel
+      : isError
+        ? currentStage?.label || ""
+        : hasStages
+          ? hasResolvedStage
+            ? `${stepPrefix} ${stepNumber} / ${totalSteps}`
+            : queuedLabel
+          : workingLabel;
+  const baseKicker =
+    (isRunning || isCancelled) &&
+    rawKickerPrefix.trim().toLowerCase() === stageTitle.trim().toLowerCase()
       ? ""
       : rawKickerPrefix;
+  const kickerPrefix =
+    titlePrefix && titlePrefix.trim()
+      ? baseKicker
+        ? `${titlePrefix.trim()} · ${baseKicker}`
+        : titlePrefix.trim()
+      : baseKicker;
   const showDetail = Boolean(
     subtitle &&
       subtitle.trim() &&
@@ -195,7 +215,7 @@ export function StudioProgressBar({
     : kickerPrefix && kickerPrefix !== stageTitle
       ? `${kickerPrefix}: ${stageTitle}`
       : stageTitle;
-  const mobileCurrentLabel = currentStage?.label || (isError ? "" : queuedLabel);
+  const mobileCurrentLabel = currentStage?.label || (isError || isCancelled ? "" : queuedLabel);
 
   if (compact) {
     return (
@@ -217,6 +237,12 @@ export function StudioProgressBar({
                 style={{ color: "var(--danger)" }}
                 aria-hidden="true"
               />
+            ) : isCancelled ? (
+              <XCircle
+                className="w-4 h-4 shrink-0"
+                style={{ color: "var(--ink-muted)" }}
+                aria-hidden="true"
+              />
             ) : isDone ? (
               <CheckCircle2
                 className="w-4 h-4 shrink-0"
@@ -230,23 +256,44 @@ export function StudioProgressBar({
               {stageTitle}
             </span>
           </div>
-          {!isError && (
-            <span
-              className="text-xs font-mono tabular-nums shrink-0"
-              style={{ color: "var(--ink-muted)" }}
-              aria-hidden={isIndeterminate ? true : undefined}
-            >
-              {isIndeterminate ? formatElapsed(elapsedSec) : `${displayPct}%`}
-            </span>
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {!isError && !isCancelled && (
+              <span
+                className="text-xs font-mono tabular-nums"
+                style={{ color: "var(--ink-muted)" }}
+                aria-hidden={isIndeterminate ? true : undefined}
+              >
+                {isIndeterminate ? formatElapsed(elapsedSec) : `${displayPct}%`}
+              </span>
+            )}
+            {isRunning && onCancel && (
+              <button
+                type="button"
+                disabled={cancelling}
+                onClick={onCancel}
+                className="px-2.5 py-0.5 rounded-full text-[11px] font-medium border cursor-pointer disabled:opacity-50"
+                style={{
+                  backgroundColor: "transparent",
+                  borderColor: "var(--border-strong)",
+                  color: "var(--danger)",
+                }}
+              >
+                {cancelling ? cancellingLabel : cancelLabel}
+              </button>
+            )}
+          </div>
         </div>
 
         <div
-          role="progressbar"
-          aria-label={stageTitle}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={isIndeterminate || isError ? undefined : displayPct}
+          {...(isError || isCancelled
+            ? { "aria-hidden": true }
+            : {
+                role: "progressbar",
+                "aria-label": stageTitle,
+                "aria-valuemin": 0,
+                "aria-valuemax": 100,
+                "aria-valuenow": isIndeterminate ? undefined : displayPct,
+              })}
           className="vs-progress-track vs-progress-track-sm"
         >
           <div
@@ -289,6 +336,12 @@ export function StudioProgressBar({
                 style={{ color: "var(--danger)" }}
                 aria-hidden="true"
               />
+            ) : isCancelled ? (
+              <XCircle
+                className="w-5 h-5"
+                style={{ color: "var(--ink-muted)" }}
+                aria-hidden="true"
+              />
             ) : isDone ? (
               <CheckCircle2
                 className="w-5 h-5"
@@ -329,7 +382,22 @@ export function StudioProgressBar({
               </span>
             </span>
           )}
-          {(isDone || isError) && onDismiss && (
+          {isRunning && onCancel && (
+            <button
+              type="button"
+              disabled={cancelling}
+              onClick={onCancel}
+              className="px-3 py-1.5 rounded-full text-xs font-medium border cursor-pointer disabled:opacity-50"
+              style={{
+                backgroundColor: "transparent",
+                borderColor: "var(--border-strong)",
+                color: "var(--danger)",
+              }}
+            >
+              {cancelling ? cancellingLabel : cancelLabel}
+            </button>
+          )}
+          {(isDone || isError || isCancelled) && onDismiss && (
             <button
               type="button"
               onClick={onDismiss}
@@ -343,11 +411,15 @@ export function StudioProgressBar({
 
       {/* Sculpted Studio Progress Rail */}
       <div
-        role="progressbar"
-        aria-label={stageTitle}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={isIndeterminate || isError ? undefined : displayPct}
+        {...(isError || isCancelled
+          ? { "aria-hidden": true }
+          : {
+              role: "progressbar",
+              "aria-label": stageTitle,
+              "aria-valuemin": 0,
+              "aria-valuemax": 100,
+              "aria-valuenow": isIndeterminate ? undefined : displayPct,
+            })}
         className="vs-progress-track"
       >
         {/* Subtle studio meter reference ticks */}
@@ -382,7 +454,13 @@ export function StudioProgressBar({
                   className="h-full rounded-full transition-all duration-300 ease-out"
                   style={{
                     width: `${railPct}%`,
-                    backgroundColor: isError ? "var(--danger)" : isDone ? "var(--success)" : "var(--accent)",
+                    backgroundColor: isError
+                      ? "var(--danger)"
+                      : isCancelled
+                        ? "var(--ink-muted)"
+                        : isDone
+                          ? "var(--success)"
+                          : "var(--accent)",
                   }}
                 />
               </div>

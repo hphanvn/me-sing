@@ -25,7 +25,7 @@ from backend.services import (
     normalize_key_name,
     run_single_file_enhancement_pipeline,
 )
-from backend.workers import JobReporter
+from backend.workers import JobCancelledError, JobReporter
 
 logger = logging.getLogger(__name__)
 
@@ -120,11 +120,15 @@ async def execute_project_enhance_render(
     loop = asyncio.get_running_loop()
 
     def on_progress(stage: JobStage, prog: float, message: str) -> None:
+        if reporter.is_cancelled:
+            raise JobCancelledError("Cancelled by user")
         scaled = progress_offset + max(0.0, min(1.0, prog)) * 0.96 * progress_scale
         scaled = max(0.0, min(0.99, scaled))
         future = asyncio.run_coroutine_threadsafe(reporter.update(stage, scaled, message), loop)
         try:
             future.result(timeout=5.0)
+        except JobCancelledError:
+            raise
         except (TimeoutError, RuntimeError, OSError, sqlite3.Error) as exc:
             logger.warning("Enhance progress update failed (%s)", exc)
             future.cancel()
@@ -156,6 +160,7 @@ async def execute_project_enhance_render(
             export_raw_mp3=False,
             progress_cb=on_progress,
         )
+        reporter.check_cancelled()
         if ext == "wav":
             if wav_target is None or not wav_target.is_file():
                 raise RuntimeError("Lossless WAV export did not produce an output file.")
@@ -164,7 +169,8 @@ async def execute_project_enhance_render(
             src_artifact = res.final_mix_path
         try:
             await asyncio.to_thread(shutil.copy2, src_artifact, output_path)
-        except Exception:
+            reporter.check_cancelled()
+        except BaseException:
             output_path.unlink(missing_ok=True)
             raise
     finally:
@@ -223,9 +229,16 @@ async def execute_project_enhance_render(
                 now,
             ),
         )
-    except Exception:
+    except BaseException:
         output_path.unlink(missing_ok=True)
         raise
+
+    async def _rollback_render() -> None:
+        await execute_write("DELETE FROM renders WHERE id = ?", (render_id,))
+        output_path.unlink(missing_ok=True)
+
+    reporter.add_cancel_rollback(_rollback_render)
+    reporter.check_cancelled()
 
     row = await fetch_one("SELECT * FROM renders WHERE id = ?", (render_id,))
     assert row is not None

@@ -1,20 +1,38 @@
-import { ArrowRight, Link2, Music, Pause, Play, Sparkles, Trash2, UploadCloud } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ArrowRight, Link2, Music, Pause, Play, Sparkles, Trash2, UploadCloud, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { api, subscribeToJob } from "../api/client";
+import { api } from "../api/client";
 import type { PlayerTrack, PlayerTrackVariant } from "../audio";
 import { useAudioPlayer } from "../audio";
 import { VOCAL_STYLE_PRESETS } from "../components/karaoke/StudioControls";
 import { RenderProgress } from "../components/RenderProgress";
 import { StudioProgressBar } from "../components/StudioProgress";
+import { isActiveJobStatus, useJobs } from "../jobs";
 import type {
   EnhanceInputType,
-  JobStatus,
+  JobStage,
   ProjectSummary,
   RenderRecord,
   VocalStyle,
 } from "../types";
 import { formatTime } from "../types";
+
+const STAGE_LABEL_KEYS: Record<JobStage, string> = {
+  queued: "stageQueued",
+  downloading: "stageDownloading",
+  converting: "stageConverting",
+  separating: "stageSeparating",
+  dereverb: "stageDereverb",
+  analyzing: "stageAnalyzing",
+  sync_cleanup: "stageSyncCleanup",
+  pitch_correction: "stagePitchCorrection",
+  mixing: "stageMixing",
+  studio_mix: "stageStudioMix",
+  exporting: "stageExporting",
+  done: "stageDone",
+  error: "stageError",
+  cancelled: "stageCancelled",
+};
 
 const INPUT_TYPE_OPTIONS: { id: EnhanceInputType; labelKey: string }[] = [
   { id: "auto", labelKey: "inputTypeAuto" },
@@ -73,11 +91,28 @@ function buildProjectTrack(p: ProjectSummary, t: Record<string, string>): Player
 export function ProjectsPage({ t }: ProjectsPageProps) {
   const navigate = useNavigate();
   const { currentTrack, isPlaying, playQueue, togglePlay, pruneTracks } = useAudioPlayer();
+  const {
+    activeJobs,
+    clientUploads,
+    jobsById,
+    cancellingIds,
+    trackJob,
+    subscribeTerminal,
+    refreshActiveJobs,
+    cancelJob,
+    dismissJob,
+    getProjectActiveJob,
+    beginClientUpload,
+  } = useJobs();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const unsubJobRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const abortRetryTimerRef = useRef<number | null>(null);
+  const initiatedJobIdsRef = useRef<Set<string>>(new Set());
+  const projectsBusyRef = useRef({ activeJobs, clientUploads });
+  projectsBusyRef.current = { activeJobs, clientUploads };
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
-  const [activeJobEnhanced, setActiveJobEnhanced] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [importingYoutube, setImportingYoutube] = useState(false);
   const [youtubeUrl, setYoutubeUrl] = useState("");
@@ -87,72 +122,131 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
   const [dragOver, setDragOver] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadProjects = async () => {
+  const loadProjects = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     const list = await api.listProjects();
+    if (seq !== loadSeqRef.current) return;
     setProjects(list);
-  };
+    for (const p of list) {
+      if (p.active_job) trackJob(p.active_job);
+    }
+  }, [trackJob]);
 
   useEffect(() => {
     void loadProjects().catch((e) =>
       setError(e instanceof Error ? e.message : "Failed to load projects")
     );
+  }, [loadProjects]);
+
+  useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      unsubJobRef.current?.();
-      unsubJobRef.current = null;
+      mountedRef.current = false;
+      uploadAbortRef.current?.abort();
+      if (abortRetryTimerRef.current !== null) {
+        window.clearTimeout(abortRetryTimerRef.current);
+        abortRetryTimerRef.current = null;
+      }
     };
   }, []);
 
-  const watchIngestJob = (project: ProjectSummary, job: JobStatus, enhanced: boolean) => {
-    unsubJobRef.current?.();
-    setProjects((prev) => [project, ...prev]);
-    setActiveJobEnhanced(enhanced);
-    setActiveJob(job);
+  const scheduleAbortReconcile = useCallback(() => {
+    const reconcile = () => {
+      void refreshActiveJobs()
+        .then(() => (mountedRef.current ? loadProjects() : undefined))
+        .catch(() => {
+          // Best-effort reconcile after aborted submit.
+        });
+    };
+    reconcile();
+    if (!mountedRef.current) return;
+    if (abortRetryTimerRef.current !== null) {
+      window.clearTimeout(abortRetryTimerRef.current);
+    }
+    abortRetryTimerRef.current = window.setTimeout(() => {
+      abortRetryTimerRef.current = null;
+      if (mountedRef.current) reconcile();
+    }, 1500);
+  }, [loadProjects, refreshActiveJobs]);
 
-    unsubJobRef.current = subscribeToJob(
-      job.id,
-      (evt) => {
-        setActiveJob(evt);
-        if (evt.status === "done") {
-          void loadProjects().catch((e) =>
-            setError(e instanceof Error ? e.message : "Failed to refresh projects")
+  useEffect(() => {
+    return subscribeTerminal((evt) => {
+      void loadProjects().catch((e) =>
+        setError(e instanceof Error ? e.message : "Failed to refresh projects")
+      );
+      if (
+        evt.status === "done" &&
+        (evt.job_type === "separate" || evt.job_type === "import_youtube") &&
+        initiatedJobIdsRef.current.has(evt.id)
+      ) {
+        initiatedJobIdsRef.current.delete(evt.id);
+        const { activeJobs: curActive, clientUploads: curUploads } = projectsBusyRef.current;
+        const hasOtherProjectsWork =
+          curUploads.some((u) => u.route === "/projects") ||
+          curActive.some(
+            (j) =>
+              j.id !== evt.id &&
+              (j.job_type === "separate" || j.job_type === "import_youtube")
           );
-          const createdRender = (evt.result as { render?: RenderRecord } | null)?.render;
-          if (enhanced) {
-            navigate(`/projects/${project.id}`, {
-              state: {
-                initialMode: "enhance",
-                initialSource: createdRender ? "mix" : "original",
-                initialRenderId: createdRender?.id ?? null,
-              },
-            });
-          } else {
-            navigate(`/projects/${project.id}`);
-          }
-        } else if (evt.status === "error") {
-          void loadProjects().catch((e) =>
-            setError(e instanceof Error ? e.message : "Failed to refresh projects")
-          );
+        if (hasOtherProjectsWork) return;
+        const createdRender = (evt.result as { render?: RenderRecord } | null)?.render;
+        if (evt.auto_enhance) {
+          navigate(`/projects/${evt.project_id}`, {
+            state: {
+              initialMode: "enhance",
+              initialSource: createdRender ? "mix" : "original",
+              initialRenderId: createdRender?.id ?? null,
+            },
+          });
+        } else {
+          navigate(`/projects/${evt.project_id}`);
         }
-      },
-      (err) => setError(err.message)
-    );
-  };
+      } else if (evt.status === "error" || evt.status === "cancelled") {
+        initiatedJobIdsRef.current.delete(evt.id);
+      }
+    });
+  }, [loadProjects, navigate, subscribeTerminal]);
+
+  const ingestJobs = useMemo(
+    () =>
+      Object.values(jobsById)
+        .filter(
+          (j) =>
+            (j.job_type === "separate" || j.job_type === "import_youtube") &&
+            (isActiveJobStatus(j.status) || j.status === "error" || j.status === "cancelled")
+        )
+        .sort((a, b) => (a.created_at < b.created_at ? 1 : -1)),
+    [jobsById]
+  );
 
   const handleUploadFile = async (file: File) => {
     if (uploading || importingYoutube) return;
     setUploading(true);
     setError(null);
     const enhanced = quickEnhance;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const endUpload = beginClientUpload(file.name, "/projects", controller);
     try {
       const { project, job } = await api.uploadProject(file, {
         autoEnhance: enhanced,
         vocalStyle,
         inputType,
+        signal: controller.signal,
       });
-      watchIngestJob(project, job, enhanced);
+      initiatedJobIdsRef.current.add(job.id);
+      loadSeqRef.current += 1;
+      setProjects((prev) => [project, ...prev.filter((p) => p.id !== project.id)]);
+      trackJob(job);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed");
+      if (err instanceof Error && err.name === "AbortError") {
+        scheduleAbortReconcile();
+      } else {
+        setError(err instanceof Error ? err.message : "Upload failed");
+      }
     } finally {
+      endUpload();
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
       setUploading(false);
     }
   };
@@ -164,17 +258,30 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
     setImportingYoutube(true);
     setError(null);
     const enhanced = quickEnhance;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const endUpload = beginClientUpload(trimmed, "/projects", controller);
     try {
       const { project, job } = await api.importYoutubeProject(trimmed, {
         autoEnhance: enhanced,
         vocalStyle,
         inputType,
+        signal: controller.signal,
       });
       setYoutubeUrl("");
-      watchIngestJob(project, job, enhanced);
+      initiatedJobIdsRef.current.add(job.id);
+      loadSeqRef.current += 1;
+      setProjects((prev) => [project, ...prev.filter((p) => p.id !== project.id)]);
+      trackJob(job);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "YouTube import failed");
+      if (err instanceof Error && err.name === "AbortError") {
+        scheduleAbortReconcile();
+      } else {
+        setError(err instanceof Error ? err.message : "YouTube import failed");
+      }
     } finally {
+      endUpload();
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
       setImportingYoutube(false);
     }
   };
@@ -182,6 +289,13 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
   const handleDelete = async (id: string) => {
     try {
       await api.deleteProject(id);
+      for (const j of Object.values(jobsById)) {
+        if (j.project_id === id) {
+          initiatedJobIdsRef.current.delete(j.id);
+          dismissJob(j.id);
+        }
+      }
+      loadSeqRef.current += 1;
       setProjects((prev) => prev.filter((p) => p.id !== id));
       pruneTracks((tr) => tr.projectId === id);
     } catch (err) {
@@ -424,19 +538,33 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
           indeterminate
           stageTitle={importingYoutube ? t.progressYoutubeConnecting : t.progressUploadingTitle}
           resetKey={importingYoutube ? "yt-connect" : "file-upload"}
+          onCancel={() => uploadAbortRef.current?.abort()}
           t={t}
         />
       )}
 
-      <RenderProgress
-        job={activeJob}
-        autoEnhance={activeJobEnhanced}
-        t={t}
-        onDismiss={() => {
-          setActiveJob(null);
-          setActiveJobEnhanced(false);
-        }}
-      />
+      {ingestJobs.map((j) => (
+        <RenderProgress
+          key={j.id}
+          job={j}
+          autoEnhance={Boolean(j.auto_enhance)}
+          onCancel={
+            isActiveJobStatus(j.status) ? () => void cancelJob(j.id).catch(() => {}) : undefined
+          }
+          cancelling={Boolean(cancellingIds[j.id])}
+          t={t}
+          onDismiss={() => {
+            initiatedJobIdsRef.current.delete(j.id);
+            loadSeqRef.current += 1;
+            setProjects((prev) =>
+              prev.map((item) =>
+                item.active_job?.id === j.id ? { ...item, active_job: null } : item
+              )
+            );
+            dismissJob(j.id);
+          }}
+        />
+      ))}
 
       {/* Project List */}
       <section className="space-y-3">
@@ -473,7 +601,25 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {projects.map((p) => {
-                    const isBusy = p.status === "processing" || p.status === "pending";
+                    const cachedActive = p.active_job ? jobsById[p.active_job.id] : undefined;
+                    const liveJob =
+                      getProjectActiveJob(p.id) ??
+                      (p.active_job &&
+                      isActiveJobStatus(p.active_job.status) &&
+                      (!cachedActive || isActiveJobStatus(cachedActive.status))
+                        ? p.active_job
+                        : null);
+                    const isBusy =
+                      Boolean(liveJob) || p.status === "processing" || p.status === "pending";
+                    const pct = liveJob
+                      ? Math.round(Math.max(0, Math.min(1, liveJob.progress)) * 100)
+                      : null;
+                    const stageLabel = liveJob
+                      ? t[STAGE_LABEL_KEYS[liveJob.stage]] ||
+                        liveJob.message ||
+                        t.progressWorkingLabel
+                      : t.progressWorkingLabel;
+                    const isCancelling = Boolean(liveJob && cancellingIds[liveJob.id]);
                     const readyIdx = readyProjects.findIndex((item) => item.id === p.id);
                     const isCurrent = currentTrack?.id === p.id;
                     const isTrackPlaying = isCurrent && isPlaying;
@@ -512,33 +658,71 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
                           <div className="min-w-0 flex-1 space-y-1">
                             <div className="font-semibold text-sm truncate">{p.name}</div>
                             {isBusy ? (
-                              <div className="flex items-center gap-2">
-                                <div
-                                  role="progressbar"
-                                  aria-label={`${p.name}: ${t.progressWorkingLabel}`}
-                                  aria-valuemin={0}
-                                  aria-valuemax={100}
-                                  className="vs-progress-track vs-progress-track-sm flex-1 max-w-[140px]"
-                                >
+                              <div className="space-y-1">
+                                <div className="flex items-center gap-2">
                                   <div
-                                    className="vs-progress-fill"
-                                    data-status="running"
-                                    data-active="true"
-                                    data-indeterminate="true"
-                                  />
+                                    role="progressbar"
+                                    aria-label={`${p.name}: ${stageLabel}`}
+                                    aria-valuemin={0}
+                                    aria-valuemax={100}
+                                    aria-valuenow={pct ?? undefined}
+                                    className="vs-progress-track vs-progress-track-sm flex-1 max-w-[160px]"
+                                  >
+                                    {pct !== null ? (
+                                      <div
+                                        className="vs-progress-fill"
+                                        data-status="running"
+                                        data-active="true"
+                                        style={{ width: `${Math.max(4, pct)}%` }}
+                                      />
+                                    ) : (
+                                      <div
+                                        className="vs-progress-fill"
+                                        data-status="running"
+                                        data-active="true"
+                                        data-indeterminate="true"
+                                      />
+                                    )}
+                                  </div>
+                                  {pct !== null && (
+                                    <span
+                                      className="text-[11px] font-mono font-semibold tabular-nums shrink-0"
+                                      style={{ color: "var(--accent)" }}
+                                    >
+                                      {pct}%
+                                    </span>
+                                  )}
                                 </div>
-                                <span
-                                  className="text-[11px] font-medium shrink-0"
-                                  style={{ color: "var(--ink-muted)" }}
-                                >
-                                  {t.progressWorkingLabel}
-                                </span>
+                                <div className="flex items-center gap-2">
+                                  <span
+                                    className="text-[11px] font-medium truncate"
+                                    style={{ color: "var(--ink-muted)" }}
+                                  >
+                                    {stageLabel}
+                                  </span>
+                                  {liveJob && (
+                                    <button
+                                      type="button"
+                                      disabled={isCancelling}
+                                      onClick={() => void cancelJob(liveJob.id).catch(() => {})}
+                                      className="text-[11px] font-semibold inline-flex items-center gap-0.5 hover:opacity-80 disabled:opacity-50 cursor-pointer shrink-0"
+                                      style={{ color: "var(--danger)" }}
+                                    >
+                                      <X className="w-3 h-3" aria-hidden="true" />
+                                      {isCancelling ? t.cancellingLabel : t.cancelBtn}
+                                    </button>
+                                  )}
+                                </div>
                               </div>
                             ) : (
                               <div className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
                                 {p.status === "ready"
                                   ? `${formatTime(p.duration_sec)}${p.median_f0_hz ? ` · ~${Math.round(p.median_f0_hz)} Hz` : ""}`
-                                  : p.status}
+                                  : p.status === "cancelled"
+                                    ? t.cancelledStatusLabel || "Cancelled"
+                                    : p.status === "error"
+                                      ? t.errorStatusLabel || "Failed"
+                                      : p.status}
                                 {p.latest_render ? ` · ${p.latest_render.label}` : ""}
                               </div>
                             )}
@@ -546,22 +730,24 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
-                          <Link
-                            to={`/projects/${p.id}`}
-                            state={
-                              p.latest_render?.mode === "enhance"
-                                ? {
-                                    initialMode: "enhance",
-                                    initialSource: "mix",
-                                    initialRenderId: p.latest_render.id,
-                                  }
-                                : undefined
-                            }
-                            className="vs-btn-secondary px-3.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
-                          >
-                            {t.openStudio}
-                            <ArrowRight className="w-3.5 h-3.5 hidden sm:inline" />
-                          </Link>
+                          {!((p.status === "cancelled" || p.status === "error") && !p.has_stems) && (
+                            <Link
+                              to={`/projects/${p.id}`}
+                              state={
+                                p.latest_render?.mode === "enhance"
+                                  ? {
+                                      initialMode: "enhance",
+                                      initialSource: "mix",
+                                      initialRenderId: p.latest_render.id,
+                                    }
+                                  : undefined
+                              }
+                              className="vs-btn-secondary px-3.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                            >
+                              {t.openStudio}
+                              <ArrowRight className="w-3.5 h-3.5 hidden sm:inline" />
+                            </Link>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleDelete(p.id)}

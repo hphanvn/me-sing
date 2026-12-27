@@ -32,6 +32,8 @@ interface ResultExportStepProps {
   job: JobStatus | null;
   isActive?: boolean;
   onAdjustSettings: () => void;
+  onCancel?: () => void;
+  cancelling?: boolean;
   rawLabel?: string;
   t: Record<string, string>;
 }
@@ -50,6 +52,7 @@ const STAGE_LABEL_KEYS: Record<JobStage, string> = {
   exporting: "stageExporting",
   done: "stageDone",
   error: "stageError",
+  cancelled: "stageCancelled",
 };
 
 const STAGE_LABELS: Record<JobStage, string> = {
@@ -66,6 +69,7 @@ const STAGE_LABELS: Record<JobStage, string> = {
   exporting: "Mastering to -14 LUFS & exporting 320 kbps MP3",
   done: "Ready",
   error: "Processing failed",
+  cancelled: "Cancelled",
 };
 
 const STYLE_LABEL_KEYS: Record<string, string> = {
@@ -94,7 +98,15 @@ const ENHANCE_STAGE_DEFS: { key: JobStage; label: string; labelKey: string }[] =
   { key: "done", label: "Ready", labelKey: "stageShortDone" },
 ];
 
-export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLabel, t }: ResultExportStepProps) {
+export function ResultExportStep({
+  job,
+  isActive = true,
+  onAdjustSettings,
+  onCancel,
+  cancelling = false,
+  rawLabel,
+  t,
+}: ResultExportStepProps) {
   const reportId = useId();
   const playerId = useId();
   const { currentTrack: dockTrack, isPlaying: isDockPlaying, playTrack } = useAudioPlayer();
@@ -472,6 +484,7 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
   }
 
   const isError = job.status === "error";
+  const isCancelled = job.status === "cancelled";
   const isDone = job.status === "done";
   const activeStageIdx =
     stageHighWater.jobId === job.id
@@ -507,6 +520,31 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
     );
   }
 
+  if (isCancelled) {
+    return (
+      <StudioProgressBar
+        stageTitle={t.processingCancelledTitle || "Processing cancelled"}
+        subtitle={t.processingCancelledDesc || job.message}
+        progress={job.progress}
+        status="cancelled"
+        stages={localizedStages}
+        activeStageIdx={activeStageIdx}
+        resetKey={job.id}
+        t={t}
+        actionSlot={
+          <button
+            type="button"
+            onClick={onAdjustSettings}
+            className="vs-btn-secondary px-4 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            {t.adjustSettingsBtn}
+          </button>
+        }
+      />
+    );
+  }
+
   if (!isDone || !result) {
     const stageText = t[STAGE_LABEL_KEYS[job.stage]] || STAGE_LABELS[job.stage] || job.message;
     return (
@@ -518,6 +556,8 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
         stages={localizedStages}
         activeStageIdx={activeStageIdx}
         resetKey={job.id}
+        onCancel={onCancel}
+        cancelling={cancelling}
         t={t}
       />
     );

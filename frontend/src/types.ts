@@ -15,7 +15,8 @@ export type JobStage =
   | "studio_mix"
   | "exporting"
   | "done"
-  | "error";
+  | "error"
+  | "cancelled";
 
 export type ScaleMode = "major" | "minor";
 export const KEY_OPTIONS = [
@@ -118,6 +119,7 @@ export interface ProjectSummary {
   vocals_audio_url: string | null;
   instrumental_audio_url: string | null;
   latest_render: RenderRecord | null;
+  active_job?: JobStatus | null;
   created_at: string;
 }
 
@@ -141,10 +143,12 @@ export interface JobStatus {
     | "remix"
     | "karaoke_enhance"
     | "enhance_file";
-  status: "queued" | "running" | "done" | "error";
+  status: "queued" | "running" | "done" | "error" | "cancelled";
   stage: JobStage;
   progress: number;
   message: string;
+  title?: string | null;
+  auto_enhance?: boolean;
   result: Record<string, unknown> | null;
   error_message: string | null;
   created_at: string;

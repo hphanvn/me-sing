@@ -1,7 +1,10 @@
 import { Loader2, Music2, Sparkles, UploadCloud } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../../api/client";
-import type { EnhanceInputType, JobStatus, KaraokeJobResult, ScaleMode, VocalStyle } from "../../types";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { ApiError, api } from "../../api/client";
+import { isActiveJobStatus, useJobs } from "../../jobs";
+import type { EnhanceInputType, KaraokeJobResult, ScaleMode, VocalStyle } from "../../types";
+import { ActiveJobRow } from "../ActiveJobsBanner";
 import { StudioAudioPlayer } from "../StudioAudioPlayer";
 import { ResultExportStep } from "./ResultExportStep";
 import { FineTuneDisclosure, VOCAL_STYLE_PRESETS, VocalStylePicker } from "./StudioControls";
@@ -11,12 +14,25 @@ interface EnhanceFileFlowProps {
   t: Record<string, string>;
 }
 
+const ENHANCE_JOB_STORAGE_KEY = "vs-enhance-file-job";
+
 export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const {
+    activeJobs,
+    jobsById,
+    cancellingIds,
+    trackJob,
+    refreshActiveJobs,
+    cancelJob,
+    beginClientUpload,
+  } = useJobs();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-  const pollGenRef = useRef(0);
   const submitGenRef = useRef(0);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const hydratedJobIdRef = useRef<string | null>(null);
+  const manualSelectionRef = useRef(false);
   const mountedRef = useRef(true);
   const objectUrlRef = useRef<string | null>(null);
 
@@ -35,81 +51,91 @@ export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [job, setJob] = useState<JobStatus | null>(null);
-  const [showResult, setShowResult] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(() =>
+    window.sessionStorage.getItem(ENHANCE_JOB_STORAGE_KEY)
+  );
+  const [showResult, setShowResult] = useState<boolean>(() =>
+    Boolean(window.sessionStorage.getItem(ENHANCE_JOB_STORAGE_KEY))
+  );
 
-  const stopPolling = useCallback(() => {
-    pollGenRef.current += 1;
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
+  const job = jobId ? jobsById[jobId] ?? null : null;
+
+  useEffect(() => {
+    const paramTab = searchParams.get("tab");
+    const paramJob = searchParams.get("job");
+    if (paramTab === "upload" && paramJob) {
+      manualSelectionRef.current = true;
+      if (paramJob !== jobId) {
+        window.sessionStorage.setItem(ENHANCE_JOB_STORAGE_KEY, paramJob);
+        hydratedJobIdRef.current = null;
+        setJobId(paramJob);
+      }
+      setShowResult(true);
+      setSearchParams({ tab: "upload" }, { replace: true });
     }
-  }, []);
+  }, [jobId, searchParams, setSearchParams]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       submitGenRef.current += 1;
-      stopPolling();
+      uploadAbortRef.current?.abort();
       if (objectUrlRef.current) {
         URL.revokeObjectURL(objectUrlRef.current);
         objectUrlRef.current = null;
       }
     };
-  }, [stopPolling]);
+  }, []);
 
-  const startPollingJob = useCallback(
-    (jobId: string) => {
-      if (!mountedRef.current) return;
-      stopPolling();
-      const myGen = pollGenRef.current;
-      let transientErrors = 0;
+  useEffect(() => {
+    if (searchParams.get("job") || manualSelectionRef.current) return;
+    const activeEnh = activeJobs.find((j) => j.job_type === "enhance_file");
+    if (!activeEnh) return;
+    const current = jobId ? jobsById[jobId] : undefined;
+    if (!jobId || !current || !isActiveJobStatus(current.status)) {
+      if (jobId !== activeEnh.id) {
+        window.sessionStorage.setItem(ENHANCE_JOB_STORAGE_KEY, activeEnh.id);
+        hydratedJobIdRef.current = activeEnh.id;
+        setJobId(activeEnh.id);
+        setShowResult(true);
+      }
+    }
+  }, [activeJobs, jobId, jobsById, searchParams]);
 
-      const scheduleNext = () => {
-        pollTimerRef.current = window.setTimeout(() => {
-          void pollOnce();
-        }, 650);
-      };
-
-      const pollOnce = async () => {
-        if (!mountedRef.current || pollGenRef.current !== myGen) return;
-        try {
-          const latest = await api.getJobStatus(jobId);
-          if (!mountedRef.current || pollGenRef.current !== myGen) return;
-          transientErrors = 0;
-          setJob(latest);
-          if (latest.status === "done" || latest.status === "error") {
-            stopPolling();
-            return;
-          }
-          scheduleNext();
-        } catch (err) {
-          if (!mountedRef.current || pollGenRef.current !== myGen) return;
-          transientErrors += 1;
-          if (transientErrors < 3) {
-            scheduleNext();
-            return;
-          }
-          stopPolling();
-          const msg = err instanceof Error ? err.message : "Lost connection while polling job status.";
-          setError(msg);
-          setJob((prev) =>
-            prev && prev.status !== "done"
-              ? { ...prev, status: "error", stage: "error", error_message: msg }
-              : prev
-          );
+  useEffect(() => {
+    if (!jobId) return undefined;
+    if (hydratedJobIdRef.current === jobId) return undefined;
+    if (jobsById[jobId]) {
+      hydratedJobIdRef.current = jobId;
+      return undefined;
+    }
+    let cancelled = false;
+    void api
+      .getJobStatus(jobId)
+      .then((fetched) => {
+        if (cancelled) return;
+        hydratedJobIdRef.current = fetched.id;
+        trackJob(fetched);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          window.sessionStorage.removeItem(ENHANCE_JOB_STORAGE_KEY);
+          hydratedJobIdRef.current = null;
+          setJobId(null);
+          setShowResult(false);
         }
-      };
-
-      void pollOnce();
-    },
-    [stopPolling]
-  );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId, jobsById, trackJob]);
 
   const handleSelectFile = (selected: File) => {
     if (submitting) return;
     submitGenRef.current += 1;
+    manualSelectionRef.current = true;
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
     }
@@ -117,8 +143,9 @@ export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
     objectUrlRef.current = url;
     setFile(selected);
     setPreviewUrl(url);
-    stopPolling();
-    setJob(null);
+    window.sessionStorage.removeItem(ENHANCE_JOB_STORAGE_KEY);
+    hydratedJobIdRef.current = null;
+    setJobId(null);
     setShowResult(false);
     setError(null);
   };
@@ -129,6 +156,9 @@ export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
     const mySubmitGen = submitGenRef.current;
     setSubmitting(true);
     setError(null);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const endUpload = beginClientUpload(file.name, "/karaoke", controller);
     try {
       const fd = new FormData();
       fd.append("file", file, file.name);
@@ -141,16 +171,24 @@ export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
       fd.append("vocal_gain_db", inputType === "vocal_only" ? "0" : String(vocalGainDb));
       fd.append("background_cleanup_strength", String(cleanupStrength));
 
-      const submitted = await api.enhanceExistingFile(fd);
+      const submitted = await api.enhanceExistingFile(fd, controller.signal);
       if (!mountedRef.current || submitGenRef.current !== mySubmitGen) return;
-      setJob(submitted);
+      manualSelectionRef.current = false;
+      const id = submitted.job_id || submitted.id;
+      window.sessionStorage.setItem(ENHANCE_JOB_STORAGE_KEY, id);
+      hydratedJobIdRef.current = id;
+      trackJob(submitted);
+      setJobId(id);
       setShowResult(true);
-      startPollingJob(submitted.job_id || submitted.id);
     } catch (err) {
-      if (mountedRef.current && submitGenRef.current === mySubmitGen) {
+      if (err instanceof Error && err.name === "AbortError") {
+        void refreshActiveJobs();
+      } else if (mountedRef.current && submitGenRef.current === mySubmitGen) {
         setError(err instanceof Error ? err.message : "Failed to submit recording for enhancement.");
       }
     } finally {
+      endUpload();
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
       if (mountedRef.current && submitGenRef.current === mySubmitGen) {
         setSubmitting(false);
       }
@@ -197,61 +235,106 @@ export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
     }
   }, [isActive]);
 
+  const otherActiveEnhanceJobs = activeJobs.filter(
+    (j) => j.job_type === "enhance_file" && !(showResult && jobId === j.id)
+  );
+  const activeEnhanceStrip =
+    otherActiveEnhanceJobs.length > 0 ? (
+      <div className="space-y-2 mb-4">
+        {otherActiveEnhanceJobs.map((j) => (
+          <ActiveJobRow
+            key={j.id}
+            job={j}
+            cancelling={Boolean(cancellingIds[j.id])}
+            onView={() => {
+              manualSelectionRef.current = true;
+              window.sessionStorage.setItem(ENHANCE_JOB_STORAGE_KEY, j.id);
+              hydratedJobIdRef.current = j.id;
+              setJobId(j.id);
+              setShowResult(true);
+            }}
+            onCancel={() => void cancelJob(j.id).catch(() => {})}
+            t={t}
+          />
+        ))}
+      </div>
+    ) : null;
+
   if (showResult && job) {
     return (
-      <ResultExportStep
-        job={job}
-        isActive={isActive}
-        rawLabel={t.original}
-        onAdjustSettings={() => setShowResult(false)}
-        t={t}
-      />
+      <>
+        {activeEnhanceStrip}
+        <ResultExportStep
+          job={job}
+          isActive={isActive}
+          rawLabel={t.original}
+          onAdjustSettings={() => {
+            manualSelectionRef.current = true;
+            setShowResult(false);
+            if (!file || !isActiveJobStatus(job.status)) {
+              window.sessionStorage.removeItem(ENHANCE_JOB_STORAGE_KEY);
+              hydratedJobIdRef.current = null;
+              setJobId(null);
+            }
+          }}
+          onCancel={
+            isActiveJobStatus(job.status) ? () => void cancelJob(job.id).catch(() => {}) : undefined
+          }
+          cancelling={Boolean(cancellingIds[job.id])}
+          t={t}
+        />
+      </>
     );
   }
 
   if (!file) {
     return (
-      <section
-        onDragOver={(e) => {
-          e.preventDefault();
-          if (!submitting) setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDragOver(false);
-          const dropped = e.dataTransfer.files?.[0];
-          if (dropped && !submitting) handleSelectFile(dropped);
-        }}
-        className="vs-card p-8 sm:p-12 text-center space-y-4 transition-colors"
-        style={{
-          borderStyle: "dashed",
-          borderColor: dragOver ? "var(--accent)" : "var(--border-strong)",
-          backgroundColor: dragOver ? "var(--accent-soft)" : "var(--card)",
-        }}
-      >
-        <div className="space-y-1.5 max-w-md mx-auto">
-          <h2 className="text-lg sm:text-xl font-semibold">{t.enhanceDropTitle}</h2>
-          <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
-            {t.enhanceDropHint}
-          </p>
-        </div>
-        {hiddenInput}
-        <button
-          type="button"
-          disabled={submitting}
-          onClick={() => fileInputRef.current?.click()}
-          className="vs-btn-primary px-5 py-2.5 text-sm inline-flex items-center gap-2 cursor-pointer"
+      <>
+        {activeEnhanceStrip}
+        <section
+          onDragOver={(e) => {
+            e.preventDefault();
+            if (!submitting) setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            const dropped = e.dataTransfer.files?.[0];
+            if (dropped && !submitting) handleSelectFile(dropped);
+          }}
+          className="vs-card p-8 sm:p-12 text-center space-y-4 transition-colors"
+          style={{
+            borderStyle: "dashed",
+            borderColor: dragOver ? "var(--accent)" : "var(--border-strong)",
+            backgroundColor: dragOver ? "var(--accent-soft)" : "var(--card)",
+          }}
         >
-          <UploadCloud className="w-4 h-4" />
-          {t.chooseFile}
-        </button>
-      </section>
+          <div className="space-y-1.5 max-w-md mx-auto">
+            <h2 className="text-lg sm:text-xl font-semibold">{t.enhanceDropTitle}</h2>
+            <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
+              {t.enhanceDropHint}
+            </p>
+          </div>
+          {hiddenInput}
+          <button
+            type="button"
+            disabled={submitting}
+            onClick={() => fileInputRef.current?.click()}
+            className="vs-btn-primary px-5 py-2.5 text-sm inline-flex items-center gap-2 cursor-pointer"
+          >
+            <UploadCloud className="w-4 h-4" />
+            {t.chooseFile}
+          </button>
+        </section>
+      </>
     );
   }
 
   return (
-    <section className="vs-card p-6 sm:p-7 space-y-6">
+    <>
+      {activeEnhanceStrip}
+      <section className="vs-card p-6 sm:p-7 space-y-6">
       {hiddenInput}
 
       {/* Compact loaded file bar with inline audio preview */}
@@ -379,6 +462,7 @@ export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
           {t.enhanceSubmitBtn}
         </button>
       </div>
-    </section>
+      </section>
+    </>
   );
 }

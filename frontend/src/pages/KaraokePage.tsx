@@ -1,13 +1,16 @@
 import { Check } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api } from "../api/client";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { ApiError, api } from "../api/client";
+import { ActiveJobRow } from "../components/ActiveJobsBanner";
 import { EnhanceFileFlow } from "../components/karaoke/EnhanceFileFlow";
 import { RecordStep } from "../components/karaoke/RecordStep";
 import { ResultExportStep } from "../components/karaoke/ResultExportStep";
 import { SyncSettingsStep } from "../components/karaoke/SyncSettingsStep";
 import { TrackStep } from "../components/karaoke/TrackStep";
 import { useWavRecorder } from "../hooks/useWavRecorder";
-import type { JobStatus, KaraokeTrackInfo, ScaleMode, VocalStyle } from "../types";
+import { isActiveJobStatus, useJobs } from "../jobs";
+import type { KaraokeTrackInfo, ScaleMode, VocalStyle } from "../types";
 
 interface KaraokePageProps {
   t: Record<string, string>;
@@ -16,15 +19,34 @@ interface KaraokePageProps {
 type StudioMode = "youtube" | "upload";
 type StepNum = 1 | 2 | 3 | 4;
 
+const KARAOKE_JOB_STORAGE_KEY = "vs-karaoke-job";
+
 export function KaraokePage({ t }: KaraokePageProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
   const recorder = useWavRecorder();
-  const pollTimerRef = useRef<number | null>(null);
-  const pollGenRef = useRef(0);
+  const {
+    activeJobs,
+    jobsById,
+    cancellingIds,
+    trackJob,
+    refreshActiveJobs,
+    cancelJob,
+    beginClientUpload,
+  } = useJobs();
   const submitGenRef = useRef(0);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const hydratedJobIdRef = useRef<string | null>(null);
+  const manualSelectionRef = useRef(false);
   const mountedRef = useRef(true);
 
-  const [mode, setMode] = useState<StudioMode>("youtube");
-  const [step, setStep] = useState<StepNum>(1);
+  const initialTab: StudioMode = searchParams.get("tab") === "upload" ? "upload" : "youtube";
+  const [mode, setMode] = useState<StudioMode>(initialTab);
+  const [jobId, setJobId] = useState<string | null>(() =>
+    window.sessionStorage.getItem(KARAOKE_JOB_STORAGE_KEY)
+  );
+  const [step, setStep] = useState<StepNum>(() =>
+    window.sessionStorage.getItem(KARAOKE_JOB_STORAGE_KEY) ? 4 : 1
+  );
   const [track, setTrack] = useState<KaraokeTrackInfo | null>(null);
   const [keyOverride, setKeyOverride] = useState("C");
   const [scaleOverride, setScaleOverride] = useState<ScaleMode>("major");
@@ -36,24 +58,81 @@ export function KaraokePage({ t }: KaraokePageProps) {
 
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
-  const [job, setJob] = useState<JobStatus | null>(null);
 
-  const stopPolling = useCallback(() => {
-    pollGenRef.current += 1;
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
+  const job = jobId ? jobsById[jobId] ?? null : null;
+
+  useEffect(() => {
+    const paramTab = searchParams.get("tab");
+    const paramJob = searchParams.get("job");
+    setMode(paramTab === "upload" ? "upload" : "youtube");
+    if (paramTab !== "upload" && paramJob) {
+      manualSelectionRef.current = true;
+      if (paramJob !== jobId) {
+        window.sessionStorage.setItem(KARAOKE_JOB_STORAGE_KEY, paramJob);
+        hydratedJobIdRef.current = null;
+        setJobId(paramJob);
+      }
+      setStep(4);
+      const next = new URLSearchParams(searchParams);
+      next.delete("job");
+      setSearchParams(next, { replace: true });
     }
-  }, []);
+  }, [jobId, searchParams, setSearchParams]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       submitGenRef.current += 1;
-      stopPolling();
+      uploadAbortRef.current?.abort();
     };
-  }, [stopPolling]);
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "youtube" || searchParams.get("job") || manualSelectionRef.current) return;
+    const activeKaraoke = activeJobs.find((j) => j.job_type === "karaoke_enhance");
+    if (!activeKaraoke) return;
+    const current = jobId ? jobsById[jobId] : undefined;
+    if (!jobId || !current || !isActiveJobStatus(current.status)) {
+      if (jobId !== activeKaraoke.id) {
+        window.sessionStorage.setItem(KARAOKE_JOB_STORAGE_KEY, activeKaraoke.id);
+        hydratedJobIdRef.current = activeKaraoke.id;
+        setJobId(activeKaraoke.id);
+        setStep(4);
+      }
+    }
+  }, [activeJobs, jobId, jobsById, mode, searchParams]);
+
+  useEffect(() => {
+    if (!jobId) return undefined;
+    if (hydratedJobIdRef.current === jobId) return undefined;
+    if (jobsById[jobId]) {
+      hydratedJobIdRef.current = jobId;
+      setStep(4);
+      return undefined;
+    }
+    let cancelled = false;
+    void api
+      .getJobStatus(jobId)
+      .then((fetched) => {
+        if (cancelled) return;
+        hydratedJobIdRef.current = fetched.id;
+        trackJob(fetched);
+        setStep(4);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 404) {
+          window.sessionStorage.removeItem(KARAOKE_JOB_STORAGE_KEY);
+          hydratedJobIdRef.current = null;
+          setJobId(null);
+          setStep((prev) => (prev === 4 ? 1 : prev));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [jobId, jobsById, trackJob]);
 
   const handleModeSwitch = (nextMode: StudioMode) => {
     if (nextMode === mode) return;
@@ -61,58 +140,12 @@ export function KaraokePage({ t }: KaraokePageProps) {
       void recorder.stop();
     }
     setMode(nextMode);
+    setSearchParams(nextMode === "upload" ? { tab: "upload" } : {}, { replace: true });
   };
-
-  const startPollingJob = useCallback(
-    (jobId: string) => {
-      if (!mountedRef.current) return;
-      stopPolling();
-      const myGen = pollGenRef.current;
-      let transientErrors = 0;
-
-      const scheduleNext = () => {
-        pollTimerRef.current = window.setTimeout(() => {
-          void pollOnce();
-        }, 650);
-      };
-
-      const pollOnce = async () => {
-        if (!mountedRef.current || pollGenRef.current !== myGen) return;
-        try {
-          const latest = await api.getJobStatus(jobId);
-          if (!mountedRef.current || pollGenRef.current !== myGen) return;
-          transientErrors = 0;
-          setJob(latest);
-          if (latest.status === "done" || latest.status === "error") {
-            stopPolling();
-            return;
-          }
-          scheduleNext();
-        } catch (err) {
-          if (!mountedRef.current || pollGenRef.current !== myGen) return;
-          transientErrors += 1;
-          if (transientErrors < 3) {
-            scheduleNext();
-            return;
-          }
-          stopPolling();
-          const msg = err instanceof Error ? err.message : "Lost connection while polling job status.";
-          setSubmitError(msg);
-          setJob((prev) =>
-            prev && prev.status !== "done"
-              ? { ...prev, status: "error", stage: "error", error_message: msg }
-              : prev
-          );
-        }
-      };
-
-      void pollOnce();
-    },
-    [stopPolling]
-  );
 
   const handleTrackReady = (prepared: KaraokeTrackInfo) => {
     submitGenRef.current += 1;
+    manualSelectionRef.current = true;
     const trackChanged = track !== null && prepared.track_id !== track.track_id;
     setTrack(prepared);
     setKeyOverride(prepared.detected_key);
@@ -121,8 +154,9 @@ export function KaraokePage({ t }: KaraokePageProps) {
       recorder.reset();
       setLatencyOffsetMs(0);
     }
-    stopPolling();
-    setJob(null);
+    window.sessionStorage.removeItem(KARAOKE_JOB_STORAGE_KEY);
+    hydratedJobIdRef.current = null;
+    setJobId(null);
     setSubmitting(false);
     setSubmitError(null);
   };
@@ -133,6 +167,9 @@ export function KaraokePage({ t }: KaraokePageProps) {
     const mySubmitGen = submitGenRef.current;
     setSubmitting(true);
     setSubmitError(null);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const endUpload = beginClientUpload(track.title, "/karaoke", controller);
     try {
       const fd = new FormData();
       fd.append("track_id", track.track_id);
@@ -145,16 +182,24 @@ export function KaraokePage({ t }: KaraokePageProps) {
       fd.append("reverb_amount", String(reverbAmount));
       fd.append("vocal_gain_db", String(vocalGainDb));
 
-      const submitted = await api.processKaraokeJob(fd);
+      const submitted = await api.processKaraokeJob(fd, controller.signal);
       if (!mountedRef.current || submitGenRef.current !== mySubmitGen) return;
-      setJob(submitted);
+      manualSelectionRef.current = false;
+      const id = submitted.job_id || submitted.id;
+      window.sessionStorage.setItem(KARAOKE_JOB_STORAGE_KEY, id);
+      hydratedJobIdRef.current = id;
+      trackJob(submitted);
+      setJobId(id);
       setStep(4);
-      startPollingJob(submitted.job_id || submitted.id);
     } catch (err) {
-      if (mountedRef.current && submitGenRef.current === mySubmitGen) {
+      if (err instanceof Error && err.name === "AbortError") {
+        void refreshActiveJobs();
+      } else if (mountedRef.current && submitGenRef.current === mySubmitGen) {
         setSubmitError(err instanceof Error ? err.message : "Failed to start processing job.");
       }
     } finally {
+      endUpload();
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
       if (mountedRef.current && submitGenRef.current === mySubmitGen) {
         setSubmitting(false);
       }
@@ -168,7 +213,7 @@ export function KaraokePage({ t }: KaraokePageProps) {
       num: 3,
       label: t.karaokeStepSync,
       enabled: Boolean(track && recorder.recording),
-      completed: Boolean(job),
+      completed: Boolean(job && job.status !== "cancelled" && job.status !== "error"),
     },
     { num: 4, label: t.karaokeStepResult, enabled: Boolean(job), completed: job?.status === "done" },
   ];
@@ -333,7 +378,34 @@ export function KaraokePage({ t }: KaraokePageProps) {
           </div>
         </nav>
 
-        {submitError && !(step === 4 && job?.status === "error") && (
+        {mode === "youtube" && (() => {
+          const otherActiveKaraokeJobs = activeJobs.filter(
+            (j) => j.job_type === "karaoke_enhance" && !(step === 4 && jobId === j.id)
+          );
+          if (otherActiveKaraokeJobs.length === 0) return null;
+          return (
+            <div className="space-y-2">
+              {otherActiveKaraokeJobs.map((j) => (
+                <ActiveJobRow
+                  key={j.id}
+                  job={j}
+                  cancelling={Boolean(cancellingIds[j.id])}
+                  onView={() => {
+                    manualSelectionRef.current = true;
+                    window.sessionStorage.setItem(KARAOKE_JOB_STORAGE_KEY, j.id);
+                    hydratedJobIdRef.current = j.id;
+                    setJobId(j.id);
+                    setStep(4);
+                  }}
+                  onCancel={() => void cancelJob(j.id).catch(() => {})}
+                  t={t}
+                />
+              ))}
+            </div>
+          );
+        })()}
+
+        {submitError && !(step === 4 && (job?.status === "error" || job?.status === "cancelled")) && (
           <p role="alert" className="text-xs font-medium" style={{ color: "var(--danger)" }}>
             {submitError}
           </p>
@@ -391,7 +463,26 @@ export function KaraokePage({ t }: KaraokePageProps) {
           <ResultExportStep
             job={job}
             isActive={mode === "youtube"}
-            onAdjustSettings={() => setStep(3)}
+            onAdjustSettings={() => {
+              manualSelectionRef.current = true;
+              const terminal = Boolean(job && !isActiveJobStatus(job.status));
+              if (!track || !recorder.recording || terminal) {
+                window.sessionStorage.removeItem(KARAOKE_JOB_STORAGE_KEY);
+                hydratedJobIdRef.current = null;
+                setJobId(null);
+              }
+              if (track && recorder.recording) {
+                setStep(3);
+              } else {
+                setStep(1);
+              }
+            }}
+            onCancel={
+              job && isActiveJobStatus(job.status)
+                ? () => void cancelJob(job.id).catch(() => {})
+                : undefined
+            }
+            cancelling={Boolean(job && cancellingIds[job.id])}
             t={t}
           />
         )}

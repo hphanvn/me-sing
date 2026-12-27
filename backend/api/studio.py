@@ -258,36 +258,52 @@ async def start_solo_render(project_id: str, payload: SoloRenderRequest) -> JobO
         render_id = uuid.uuid4().hex[:10]
         ext = payload.mix.export_format
         output_path = renders_dir / f"solo_{render_id}.{ext}"
-        await asyncio.to_thread(
-            mix_and_export,
-            vocal_path=vocal_cache_path,
-            instrumental_path=Path(proj["instrumental_path"]),
-            output_path=output_path,
-            mix=payload.mix,
-            sample_rate=int(proj["sample_rate"]),
-        )
+        try:
+            await asyncio.to_thread(
+                mix_and_export,
+                vocal_path=vocal_cache_path,
+                instrumental_path=Path(proj["instrumental_path"]),
+                output_path=output_path,
+                mix=payload.mix,
+                sample_rate=int(proj["sample_rate"]),
+            )
+            reporter.check_cancelled()
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
 
         label = (payload.label or f"Solo · {voice['name']} ({payload.pitch_shift:+d} st)").strip()
         render_settings = payload.model_dump()
         now = utc_now_iso()
-        await execute_write(
-            """
-            INSERT INTO renders (
-                id, project_id, mode, label, output_path,
-                vocal_cache_path, export_format, settings_json, created_at
-            ) VALUES (?, ?, 'solo', ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                render_id,
-                project_id,
-                label,
-                str(output_path),
-                str(vocal_cache_path),
-                ext,
-                json.dumps(render_settings),
-                now,
-            ),
-        )
+        try:
+            await execute_write(
+                """
+                INSERT INTO renders (
+                    id, project_id, mode, label, output_path,
+                    vocal_cache_path, export_format, settings_json, created_at
+                ) VALUES (?, ?, 'solo', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    render_id,
+                    project_id,
+                    label,
+                    str(output_path),
+                    str(vocal_cache_path),
+                    ext,
+                    json.dumps(render_settings),
+                    now,
+                ),
+            )
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
+
+        async def _rollback_render() -> None:
+            await execute_write("DELETE FROM renders WHERE id = ?", (render_id,))
+            output_path.unlink(missing_ok=True)
+
+        reporter.add_cancel_rollback(_rollback_render)
+        reporter.check_cancelled()
         row = await fetch_one("SELECT * FROM renders WHERE id = ?", (render_id,))
         assert row is not None
         return {"render": row_to_render(row).model_dump()}
@@ -298,6 +314,7 @@ async def start_solo_render(project_id: str, payload: SoloRenderRequest) -> JobO
         coro_factory=_job,
         initial_message="Queued Solo Cover render",
         require_gpu_lock=True,
+        title=proj["name"],
     )
 
 
@@ -361,35 +378,51 @@ async def start_duet_render(project_id: str, payload: DuetRenderRequest) -> JobO
         render_id = uuid.uuid4().hex[:10]
         ext = payload.mix.export_format
         output_path = renders_dir / f"duet_{render_id}.{ext}"
-        await asyncio.to_thread(
-            mix_and_export,
-            vocal_path=vocal_cache_path,
-            instrumental_path=Path(proj["instrumental_path"]),
-            output_path=output_path,
-            mix=payload.mix,
-            sample_rate=int(proj["sample_rate"]),
-        )
+        try:
+            await asyncio.to_thread(
+                mix_and_export,
+                vocal_path=vocal_cache_path,
+                instrumental_path=Path(proj["instrumental_path"]),
+                output_path=output_path,
+                mix=payload.mix,
+                sample_rate=int(proj["sample_rate"]),
+            )
+            reporter.check_cancelled()
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
 
         label = (payload.label or f"Duet Mix ({len(segments)} phrases)").strip()
         now = utc_now_iso()
-        await execute_write(
-            """
-            INSERT INTO renders (
-                id, project_id, mode, label, output_path,
-                vocal_cache_path, export_format, settings_json, created_at
-            ) VALUES (?, ?, 'duet', ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                render_id,
-                project_id,
-                label,
-                str(output_path),
-                str(vocal_cache_path),
-                ext,
-                json.dumps(payload.model_dump()),
-                now,
-            ),
-        )
+        try:
+            await execute_write(
+                """
+                INSERT INTO renders (
+                    id, project_id, mode, label, output_path,
+                    vocal_cache_path, export_format, settings_json, created_at
+                ) VALUES (?, ?, 'duet', ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    render_id,
+                    project_id,
+                    label,
+                    str(output_path),
+                    str(vocal_cache_path),
+                    ext,
+                    json.dumps(payload.model_dump()),
+                    now,
+                ),
+            )
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
+
+        async def _rollback_render() -> None:
+            await execute_write("DELETE FROM renders WHERE id = ?", (render_id,))
+            output_path.unlink(missing_ok=True)
+
+        reporter.add_cancel_rollback(_rollback_render)
+        reporter.check_cancelled()
         row = await fetch_one("SELECT * FROM renders WHERE id = ?", (render_id,))
         assert row is not None
         return {"render": row_to_render(row).model_dump()}
@@ -400,6 +433,7 @@ async def start_duet_render(project_id: str, payload: DuetRenderRequest) -> JobO
         coro_factory=_job,
         initial_message="Queued Duet Mix render",
         require_gpu_lock=True,
+        title=proj["name"],
     )
 
 
@@ -427,6 +461,7 @@ async def start_enhance_render(project_id: str, payload: EnhanceProjectRenderReq
         coro_factory=lambda rep: execute_project_enhance_render(proj, payload, rep),
         initial_message="Queued studio enhancement of existing vocal",
         require_gpu_lock=True,
+        title=proj["name"],
     )
 
 
@@ -461,38 +496,54 @@ async def fast_remix_render(project_id: str, payload: RemixRequest) -> JobOut:
         ext = payload.mix.export_format
         output_path = renders_dir / f"{source_render['mode']}_remix_{render_id}.{ext}"
 
-        await asyncio.to_thread(
-            mix_and_export,
-            vocal_path=vocal_cache_path,
-            instrumental_path=Path(proj["instrumental_path"]),
-            output_path=output_path,
-            mix=payload.mix,
-            vocal_extra_key_shift=extra_key_delta,
-            sample_rate=int(proj["sample_rate"]),
-        )
+        try:
+            await asyncio.to_thread(
+                mix_and_export,
+                vocal_path=vocal_cache_path,
+                instrumental_path=Path(proj["instrumental_path"]),
+                output_path=output_path,
+                mix=payload.mix,
+                vocal_extra_key_shift=extra_key_delta,
+                sample_rate=int(proj["sample_rate"]),
+            )
+            reporter.check_cancelled()
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
 
         new_settings = {**prev_settings, "mix": payload.mix.model_dump()}
         label = (payload.label or f"{source_render['label']} · Remix").strip()[:100]
         now = utc_now_iso()
-        await execute_write(
-            """
-            INSERT INTO renders (
-                id, project_id, mode, label, output_path,
-                vocal_cache_path, export_format, settings_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                render_id,
-                project_id,
-                source_render["mode"],
-                label,
-                str(output_path),
-                str(vocal_cache_path),
-                ext,
-                json.dumps(new_settings),
-                now,
-            ),
-        )
+        try:
+            await execute_write(
+                """
+                INSERT INTO renders (
+                    id, project_id, mode, label, output_path,
+                    vocal_cache_path, export_format, settings_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    render_id,
+                    project_id,
+                    source_render["mode"],
+                    label,
+                    str(output_path),
+                    str(vocal_cache_path),
+                    ext,
+                    json.dumps(new_settings),
+                    now,
+                ),
+            )
+        except BaseException:
+            output_path.unlink(missing_ok=True)
+            raise
+
+        async def _rollback_render() -> None:
+            await execute_write("DELETE FROM renders WHERE id = ?", (render_id,))
+            output_path.unlink(missing_ok=True)
+
+        reporter.add_cancel_rollback(_rollback_render)
+        reporter.check_cancelled()
         row = await fetch_one("SELECT * FROM renders WHERE id = ?", (render_id,))
         assert row is not None
         return {"render": row_to_render(row).model_dump()}
@@ -503,6 +554,7 @@ async def fast_remix_render(project_id: str, payload: RemixRequest) -> JobOut:
         coro_factory=_job,
         initial_message="Starting fast FX remix",
         require_gpu_lock=False,
+        title=proj["name"],
     )
 
 

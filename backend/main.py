@@ -15,6 +15,7 @@ from backend.api import jobs_router, karaoke_router, projects_router, studio_rou
 from backend.audio import audio_runtime_capabilities
 from backend.config import get_settings
 from backend.db import init_db
+from backend.workers import get_job_runner
 
 FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 
@@ -23,6 +24,7 @@ FRONTEND_DIST = Path(__file__).resolve().parent.parent / "frontend" / "dist"
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     get_settings().ensure_dirs()
     await init_db()
+    await get_job_runner().reconcile_orphaned_jobs()
     yield
 
 

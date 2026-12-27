@@ -361,6 +361,12 @@ summary::-webkit-details-marker {
   box-shadow: none;
 }
 
+.vs-progress-fill[data-status="cancelled"] {
+  background: var(--ink-muted);
+  box-shadow: none;
+  opacity: 0.45;
+}
+
 .vs-progress-fill[data-indeterminate="true"] {
   width: 38% !important;
   transition: none;

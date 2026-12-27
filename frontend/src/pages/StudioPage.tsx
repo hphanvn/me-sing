@@ -1,7 +1,7 @@
 import { ArrowLeft, Music2, Sparkles, Users } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
-import { api, subscribeToJob } from "../api/client";
+import { api } from "../api/client";
 import type { PlayerTrackVariant } from "../audio";
 import { useAudioPlayer } from "../audio";
 import { DuetTimeline } from "../components/DuetTimeline";
@@ -13,10 +13,10 @@ import { RenderProgress } from "../components/RenderProgress";
 import { SoloPanel } from "../components/SoloPanel";
 import { StudioAudioPlayer } from "../components/StudioAudioPlayer";
 import { StudioProgressBar } from "../components/StudioProgress";
+import { isActiveJobStatus, useJobs } from "../jobs";
 import type {
   EnhanceInputType,
   ExportFormat,
-  JobStatus,
   KaraokeMetrics,
   MixSettings,
   ProjectDetail,
@@ -46,8 +46,16 @@ export function StudioPage({ t }: StudioPageProps) {
   const location = useLocation();
   const navState = (location.state as StudioNavState | null) ?? null;
   const { playTrack, pruneTracks } = useAudioPlayer();
+  const {
+    jobsById,
+    cancellingIds,
+    trackJob,
+    subscribeTerminal,
+    cancelJob,
+    dismissJob,
+    getProjectActiveJob,
+  } = useJobs();
 
-  const unsubJobRef = useRef<(() => void) | null>(null);
   const projectGenRef = useRef(0);
   const soloVoiceIdRef = useRef<string | null>(null);
   const submittingEnhanceRef = useRef(false);
@@ -86,7 +94,8 @@ export function StudioPage({ t }: StudioPageProps) {
 
   // Shared Studio FX
   const [mix, setMix] = useState<MixSettings>(DEFAULT_MIX_SETTINGS);
-  const [activeJob, setActiveJob] = useState<JobStatus | null>(null);
+  const [trackedJobId, setTrackedJobId] = useState<string | null>(null);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -101,6 +110,10 @@ export function StudioPage({ t }: StudioPageProps) {
     setProject(proj);
     setVoices(vList);
     setMockAi(health.mock_ai);
+    if (proj.active_job) {
+      trackJob(proj.active_job);
+      setTrackedJobId(proj.active_job.id);
+    }
 
     if (proj.renders.length > 0) {
       setActiveRenderId((prev) =>
@@ -129,19 +142,18 @@ export function StudioPage({ t }: StudioPageProps) {
       soloVoiceIdRef.current = null;
       setSoloVoiceId(null);
     }
-  }, [projectId]);
+  }, [projectId, trackJob]);
 
   useEffect(() => {
     const myGen = ++projectGenRef.current;
-    unsubJobRef.current?.();
-    unsubJobRef.current = null;
     soloVoiceIdRef.current = null;
     submittingEnhanceRef.current = false;
 
     const state = (location.state as StudioNavState | null) ?? null;
     userPickedModeRef.current = Boolean(state?.initialMode);
     setProject(null);
-    setActiveJob(null);
+    setTrackedJobId(null);
+    setDismissedJobId(null);
     setError(null);
     setMode(state?.initialMode ?? "enhance");
     setPlaybackSource(state?.initialSource ?? "original");
@@ -156,45 +168,53 @@ export function StudioPage({ t }: StudioPageProps) {
 
     return () => {
       projectGenRef.current += 1;
-      unsubJobRef.current?.();
-      unsubJobRef.current = null;
     };
     // Intentionally keyed by projectId so nav state seeds once per project transition without refetch loops.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projectId, loadAll]);
 
-  const watchJob = (job: JobStatus) => {
-    unsubJobRef.current?.();
-    const myGen = projectGenRef.current;
-    setActiveJob(job);
-    unsubJobRef.current = subscribeToJob(
-      job.id,
-      (evt) => {
-        if (projectGenRef.current !== myGen) return;
-        setActiveJob(evt);
-        if (evt.status === "done") {
-          const newRender = (evt.result as { render?: RenderRecord } | null)?.render;
-          void loadAll()
-            .then(() => {
-              if (projectGenRef.current !== myGen) return;
-              if (newRender) {
-                setActiveRenderId(newRender.id);
-                setPlaybackSource("mix");
-                setStudioSource("mix");
-              }
-            })
-            .catch((e) => {
-              if (projectGenRef.current === myGen) {
-                setError(e instanceof Error ? e.message : "Failed to refresh project");
-              }
-            });
-        }
-      },
-      (err) => {
-        if (projectGenRef.current === myGen) setError(err.message);
-      }
-    );
-  };
+  const liveProjectJob = getProjectActiveJob(projectId);
+
+  useEffect(() => {
+    if (liveProjectJob && liveProjectJob.id !== trackedJobId) {
+      setTrackedJobId(liveProjectJob.id);
+      setDismissedJobId((prev) => (prev === liveProjectJob.id ? null : prev));
+    }
+  }, [liveProjectJob, trackedJobId]);
+
+  useEffect(() => {
+    return subscribeTerminal((evt) => {
+      if (!projectId || evt.project_id !== projectId) return;
+      const myGen = projectGenRef.current;
+      const newRender =
+        evt.status === "done"
+          ? (evt.result as { render?: RenderRecord } | null)?.render
+          : undefined;
+      void loadAll()
+        .then(() => {
+          if (projectGenRef.current !== myGen) return;
+          if (newRender) {
+            setActiveRenderId(newRender.id);
+            setPlaybackSource("mix");
+            setStudioSource("mix");
+          }
+        })
+        .catch((e) => {
+          if (projectGenRef.current === myGen) {
+            setError(e instanceof Error ? e.message : "Failed to refresh project");
+          }
+        });
+    });
+  }, [loadAll, projectId, subscribeTerminal]);
+
+  const displayedJob = useMemo(() => {
+    if (liveProjectJob) return liveProjectJob;
+    if (trackedJobId && trackedJobId !== dismissedJobId) {
+      const candidate = jobsById[trackedJobId];
+      if (candidate && candidate.project_id === projectId) return candidate;
+    }
+    return null;
+  }, [dismissedJobId, jobsById, liveProjectJob, projectId, trackedJobId]);
 
   const handleSelectMode = (next: RenderMode) => {
     userPickedModeRef.current = true;
@@ -226,7 +246,9 @@ export function StudioPage({ t }: StudioPageProps) {
         scale_override: enhScale || null,
         export_format: enhFormat,
       });
-      watchJob(job);
+      setTrackedJobId(job.id);
+      setDismissedJobId(null);
+      trackJob(job);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Enhance render failed");
     } finally {
@@ -256,7 +278,9 @@ export function StudioPage({ t }: StudioPageProps) {
         rms_mix_rate: soloRmsMix,
         mix,
       });
-      watchJob(job);
+      setTrackedJobId(job.id);
+      setDismissedJobId(null);
+      trackJob(job);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Solo render failed");
     }
@@ -267,7 +291,9 @@ export function StudioPage({ t }: StudioPageProps) {
     setError(null);
     try {
       const job = await api.renderDuet(projectId, { mix });
-      watchJob(job);
+      setTrackedJobId(job.id);
+      setDismissedJobId(null);
+      trackJob(job);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Duet render failed");
     }
@@ -281,7 +307,9 @@ export function StudioPage({ t }: StudioPageProps) {
         render_id: activeRenderId,
         mix,
       });
-      watchJob(job);
+      setTrackedJobId(job.id);
+      setDismissedJobId(null);
+      trackJob(job);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Fast remix failed");
     }
@@ -396,7 +424,11 @@ export function StudioPage({ t }: StudioPageProps) {
     playbackSource === "mix" && activeRender
       ? activeRender.audio_url
       : project.original_audio_url;
-  const busy = Boolean(activeJob && (activeJob.status === "queued" || activeJob.status === "running"));
+  const busy =
+    Boolean(liveProjectJob) ||
+    project.status === "pending" ||
+    project.status === "processing" ||
+    (!project.has_stems && project.status !== "ready");
   const enhanceMetrics =
     activeRender?.mode === "enhance"
       ? ((activeRender.settings as { metrics?: KaraokeMetrics } | undefined)?.metrics ?? null)
@@ -551,7 +583,40 @@ export function StudioPage({ t }: StudioPageProps) {
         </div>
       )}
 
-      <RenderProgress job={activeJob} t={t} onDismiss={() => setActiveJob(null)} />
+      <RenderProgress
+        job={displayedJob}
+        autoEnhance={Boolean(displayedJob?.auto_enhance)}
+        onCancel={
+          displayedJob && isActiveJobStatus(displayedJob.status)
+            ? () => void cancelJob(displayedJob.id).catch(() => {})
+            : undefined
+        }
+        cancelling={Boolean(displayedJob && cancellingIds[displayedJob.id])}
+        t={t}
+        onDismiss={() => {
+          if (displayedJob) {
+            setDismissedJobId(displayedJob.id);
+            dismissJob(displayedJob.id);
+          }
+        }}
+      />
+
+      {!displayedJob &&
+        !project.has_stems &&
+        (project.status === "cancelled" || project.status === "error") && (
+          <div
+            role={project.status === "error" ? "alert" : "status"}
+            className="vs-card p-4 text-sm"
+            style={{
+              borderColor: project.status === "error" ? "var(--danger)" : "var(--border-strong)",
+              color: project.status === "error" ? "var(--danger)" : "var(--ink-secondary)",
+            }}
+          >
+            {project.status === "cancelled"
+              ? t.processingCancelledDesc
+              : project.error_message || t.processingFailedTitle}
+          </div>
+        )}
 
       {/* Full Studio Waveform Player (shown in Enhance & Solo Modes; Duet Mode uses WaveSurfer timeline) */}
       {(mode === "enhance" || mode === "solo") && (() => {

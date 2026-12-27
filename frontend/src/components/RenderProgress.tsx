@@ -67,23 +67,34 @@ const STAGE_HEADLINE_KEYS: Record<JobStage, string> = {
   exporting: "stageExporting",
   done: "stageDone",
   error: "stageError",
+  cancelled: "processingCancelledTitle",
 };
 
 interface RenderProgressProps {
   job: JobStatus | null;
   autoEnhance?: boolean;
+  onCancel?: () => void;
+  cancelling?: boolean;
   onDismiss?: () => void;
   t?: Record<string, string>;
 }
 
-export function RenderProgress({ job, autoEnhance = false, onDismiss, t }: RenderProgressProps) {
+export function RenderProgress({
+  job,
+  autoEnhance = false,
+  onCancel,
+  cancelling = false,
+  onDismiss,
+  t,
+}: RenderProgressProps) {
   const [highWater, setHighWater] = useState<{ jobId: string; idx: number }>({
     jobId: "",
     idx: -1,
   });
 
+  const effectiveAutoEnhance = autoEnhance || Boolean(job?.auto_enhance);
   const isAutoEnhanceIngest = Boolean(
-    job && autoEnhance && (job.job_type === "separate" || job.job_type === "import_youtube")
+    job && effectiveAutoEnhance && (job.job_type === "separate" || job.job_type === "import_youtube")
   );
   const stageDefs = !job
     ? RENDER_STAGES
@@ -126,7 +137,14 @@ export function RenderProgress({ job, autoEnhance = false, onDismiss, t }: Rende
 
   const activeIdx =
     highWater.jobId === job.id ? Math.max(highWater.idx, rawIdx) : rawIdx;
-  const status = job.status === "error" ? "error" : job.status === "done" ? "done" : "running";
+  const status =
+    job.status === "error"
+      ? "error"
+      : job.status === "cancelled"
+        ? "cancelled"
+        : job.status === "done"
+          ? "done"
+          : "running";
   const stages: StageMilestone[] = stageDefs.map((s) => ({
     key: s.key,
     label: t?.[s.labelKey] || s.label,
@@ -147,24 +165,31 @@ export function RenderProgress({ job, autoEnhance = false, onDismiss, t }: Rende
   const stageTitle =
     status === "error"
       ? t?.processingFailedTitle || "Processing failed"
-      : t?.[headlineKey] || job.message || job.stage;
+      : status === "cancelled"
+        ? t?.processingCancelledTitle || "Cancelled"
+        : t?.[headlineKey] || job.message || job.stage;
   const isEnglishUi = !t || t.progressCompleteLabel === "Complete";
   const subtitle =
     status === "error"
       ? job.error_message || job.message
-      : status === "running" && isEnglishUi
-        ? job.message
-        : undefined;
+      : status === "cancelled"
+        ? t?.processingCancelledDesc || job.message
+        : status === "running" && isEnglishUi
+          ? job.message
+          : undefined;
 
   return (
     <StudioProgressBar
       stageTitle={stageTitle}
+      titlePrefix={job.title || undefined}
       subtitle={subtitle}
       progress={job.progress}
       status={status}
       stages={stages}
       activeStageIdx={activeIdx}
       resetKey={job.id}
+      onCancel={status === "running" ? onCancel : undefined}
+      cancelling={cancelling}
       onDismiss={status !== "running" ? onDismiss : undefined}
       t={t}
     />

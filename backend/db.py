@@ -93,6 +93,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     stage TEXT NOT NULL,
     progress REAL NOT NULL DEFAULT 0.0,
     message TEXT NOT NULL DEFAULT '',
+    title TEXT,
+    auto_enhance INTEGER NOT NULL DEFAULT 0,
     result_json TEXT,
     error_message TEXT,
     created_at TEXT NOT NULL,
@@ -149,6 +151,12 @@ async def init_db() -> None:
             await db.execute("ALTER TABLE voices ADD COLUMN sample_path TEXT")
         if "sample_duration_sec" not in existing_cols:
             await db.execute("ALTER TABLE voices ADD COLUMN sample_duration_sec REAL")
+        job_cursor = await db.execute("PRAGMA table_info(jobs)")
+        job_cols = {str(row["name"]) for row in await job_cursor.fetchall()}
+        if "title" not in job_cols:
+            await db.execute("ALTER TABLE jobs ADD COLUMN title TEXT")
+        if "auto_enhance" not in job_cols:
+            await db.execute("ALTER TABLE jobs ADD COLUMN auto_enhance INTEGER NOT NULL DEFAULT 0")
         await db.commit()
 
 
@@ -170,6 +178,14 @@ async def execute_write(query: str, params: tuple[Any, ...] = ()) -> None:
     async with get_db() as db:
         await db.execute(query, params)
         await db.commit()
+
+
+async def execute_write_rowcount(query: str, params: tuple[Any, ...] = ()) -> int:
+    async with get_db() as db:
+        cursor = await db.execute(query, params)
+        rowcount = int(cursor.rowcount)
+        await db.commit()
+        return rowcount
 
 
 async def replace_project_segments(

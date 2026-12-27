@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import numpy as np
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 
 from backend.api._enhance_helper import (
@@ -31,6 +31,7 @@ from backend.audio import (
 from backend.config import get_settings
 from backend.db import (
     execute_write,
+    execute_write_rowcount,
     fetch_all,
     fetch_one,
     replace_project_segments,
@@ -49,11 +50,12 @@ from backend.schemas import (
     YouTubeImportRequest,
 )
 from backend.services import detect_recording_mode
-from backend.workers import JobReporter, get_job_runner
+from backend.workers import JobCancelledError, JobReporter, get_job_runner
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 ALLOWED_AUDIO_EXTS = {".mp3", ".wav", ".flac", ".m4a", ".ogg"}
+_CLEANUP_TASKS: set[asyncio.Task[None]] = set()
 
 
 def row_to_render(row: dict[str, Any]) -> RenderOut:
@@ -90,7 +92,11 @@ def row_to_segment(row: dict[str, Any]) -> SegmentOut:
     )
 
 
-def _row_to_project(row: dict[str, Any], latest_render: RenderOut | None = None) -> ProjectOut:
+def _row_to_project(
+    row: dict[str, Any],
+    latest_render: RenderOut | None = None,
+    active_job: JobOut | None = None,
+) -> ProjectOut:
     pid = row["id"]
     has_stems = bool(
         row.get("vocals_dry_path")
@@ -114,6 +120,7 @@ def _row_to_project(row: dict[str, Any], latest_render: RenderOut | None = None)
         vocals_audio_url=f"/api/projects/{pid}/audio/vocals" if has_stems else None,
         instrumental_audio_url=f"/api/projects/{pid}/audio/instrumental" if has_stems else None,
         latest_render=latest_render,
+        active_job=active_job,
         created_at=row["created_at"],
     )
 
@@ -128,8 +135,9 @@ async def _run_project_ingest_job(
     vocal_style: VocalStyle = "natural",
     input_type: EnhanceInputType = "auto",
 ) -> dict[str, Any]:
+    reporter.check_cancelled()
     await execute_write(
-        "UPDATE projects SET status = ?, error_message = NULL WHERE id = ?",
+        "UPDATE projects SET status = ?, error_message = NULL WHERE id = ? AND status IN ('pending', 'processing')",
         ("processing", project_id),
     )
     stems_ready = False
@@ -148,9 +156,11 @@ async def _run_project_ingest_job(
                 probe_audio, probe_sr = await asyncio.to_thread(
                     load_audio_stereo_f32, source_path, settings.sample_rate
                 )
+                reporter.check_cancelled()
                 effective_input_type = await asyncio.to_thread(
                     detect_recording_mode, probe_audio, probe_sr
                 )
+                reporter.check_cancelled()
                 skip_sep = effective_input_type == "vocal_only"
 
         async def _sep_progress(stage: str, progress: float, message: str) -> None:
@@ -162,6 +172,7 @@ async def _run_project_ingest_job(
                 probe_audio, probe_sr = await asyncio.to_thread(
                     load_audio_stereo_f32, source_path, settings.sample_rate
                 )
+                reporter.check_cancelled()
             audio_arr = probe_audio
             total_samples = int(audio_arr.shape[0])
             vocals_raw_path = stems_dir / "vocals_raw.wav"
@@ -178,6 +189,7 @@ async def _run_project_ingest_job(
                 marker_path.write_text("vocal_only\n", encoding="utf-8")
 
             await asyncio.to_thread(_write_vocal_only_stems)
+            reporter.check_cancelled()
             stem_result = StemResult(
                 vocals_raw_path=vocals_raw_path,
                 vocals_dry_path=vocals_dry_path,
@@ -206,6 +218,7 @@ async def _run_project_ingest_job(
             stem_result.vocals_dry_path,
             settings.sample_rate,
         )
+        reporter.check_cancelled()
 
         seg_dicts = [
             {
@@ -223,14 +236,15 @@ async def _run_project_ingest_job(
             for p in analysis.phrases
         ]
         await replace_project_segments(project_id, seg_dicts)
+        reporter.check_cancelled()
 
-        await execute_write(
+        updated_rows = await execute_write_rowcount(
             """
             UPDATE projects
             SET vocals_raw_path = ?, vocals_dry_path = ?, instrumental_path = ?,
                 duration_sec = ?, sample_rate = ?, total_samples = ?,
-                median_f0_hz = ?, status = 'ready', error_message = NULL
-            WHERE id = ?
+                median_f0_hz = ?, status = ?, error_message = NULL
+            WHERE id = ? AND status IN ('pending', 'processing')
             """,
             (
                 str(stem_result.vocals_raw_path),
@@ -240,10 +254,14 @@ async def _run_project_ingest_job(
                 stem_result.sample_rate,
                 stem_result.total_samples,
                 analysis.median_f0_hz,
+                "processing" if auto_enhance else "ready",
                 project_id,
             ),
         )
+        if updated_rows == 0:
+            raise JobCancelledError("Cancelled by user")
         stems_ready = True
+        reporter.check_cancelled()
         result_payload: dict[str, Any] = {
             "project_id": project_id,
             "duration_sec": stem_result.duration_sec,
@@ -268,11 +286,38 @@ async def _run_project_ingest_job(
                 progress_scale=0.55,
             )
             result_payload["render"] = enhance_res["render"]
-        return result_payload
-    except Exception as exc:
-        if not stems_ready:
+            reporter.check_cancelled()
             await execute_write(
-                "UPDATE projects SET status = 'error', error_message = ? WHERE id = ?",
+                "UPDATE projects SET status = 'ready', error_message = NULL WHERE id = ? AND status IN ('pending', 'processing')",
+                (project_id,),
+            )
+        return result_payload
+    except (asyncio.CancelledError, JobCancelledError):
+        if stems_ready:
+            await execute_write(
+                "UPDATE projects SET status = 'ready', error_message = NULL WHERE id = ? AND status IN ('pending', 'processing')",
+                (project_id,),
+            )
+        else:
+            await execute_write(
+                "UPDATE projects SET status = 'cancelled', error_message = 'Cancelled by user' WHERE id = ? AND status IN ('pending', 'processing')",
+                (project_id,),
+            )
+        raise
+    except Exception as exc:
+        if stems_ready:
+            await execute_write(
+                "UPDATE projects SET status = 'ready', error_message = NULL WHERE id = ? AND status IN ('pending', 'processing')",
+                (project_id,),
+            )
+        elif reporter.is_cancelled:
+            await execute_write(
+                "UPDATE projects SET status = 'cancelled', error_message = 'Cancelled by user' WHERE id = ? AND status IN ('pending', 'processing')",
+                (project_id,),
+            )
+        else:
+            await execute_write(
+                "UPDATE projects SET status = 'error', error_message = ? WHERE id = ? AND status IN ('pending', 'processing')",
                 (str(exc), project_id),
             )
         raise
@@ -316,24 +361,27 @@ async def _run_youtube_ingest_job(
     vocal_style: VocalStyle = "natural",
     input_type: EnhanceInputType = "auto",
 ) -> dict[str, Any]:
+    reporter.check_cancelled()
     await execute_write(
-        "UPDATE projects SET status = 'processing', error_message = NULL WHERE id = ?",
+        "UPDATE projects SET status = 'processing', error_message = NULL WHERE id = ? AND status IN ('pending', 'processing')",
         (project_id,),
     )
     try:
         await reporter.update("downloading", 0.06, "Downloading audio from YouTube...")
         dl = await asyncio.to_thread(download_youtube_audio, canonical_url, project_dir)
+        reporter.check_cancelled()
 
         source_hash = await asyncio.to_thread(sha256_file, dl.audio_path)
         if not (auto_enhance and input_type == "vocal_only"):
             await _copy_cached_stems_if_present(source_hash, stems_dir)
 
         final_name = (custom_name.strip()[:100] if custom_name and custom_name.strip() else dl.title)
+        reporter.check_cancelled()
         await execute_write(
             """
             UPDATE projects
             SET name = ?, original_filename = ?, source_hash = ?, source_path = ?
-            WHERE id = ?
+            WHERE id = ? AND status IN ('pending', 'processing')
             """,
             (
                 final_name,
@@ -343,11 +391,25 @@ async def _run_youtube_ingest_job(
                 project_id,
             ),
         )
-    except Exception as exc:
+        await get_job_runner().update_job_title(reporter.job_id, final_name)
+        reporter.check_cancelled()
+    except (asyncio.CancelledError, JobCancelledError):
         await execute_write(
-            "UPDATE projects SET status = 'error', error_message = ? WHERE id = ?",
-            (str(exc), project_id),
+            "UPDATE projects SET status = 'cancelled', error_message = 'Cancelled by user' WHERE id = ? AND status IN ('pending', 'processing')",
+            (project_id,),
         )
+        raise
+    except Exception as exc:
+        if reporter.is_cancelled:
+            await execute_write(
+                "UPDATE projects SET status = 'cancelled', error_message = 'Cancelled by user' WHERE id = ? AND status IN ('pending', 'processing')",
+                (project_id,),
+            )
+        else:
+            await execute_write(
+                "UPDATE projects SET status = 'error', error_message = ? WHERE id = ? AND status IN ('pending', 'processing')",
+                (str(exc), project_id),
+            )
         raise
 
     return await _run_project_ingest_job(
@@ -363,6 +425,7 @@ async def _run_youtube_ingest_job(
 
 @router.get("", response_model=list[ProjectOut])
 async def list_projects() -> list[ProjectOut]:
+    runner = get_job_runner()
     rows = await fetch_all("SELECT * FROM projects ORDER BY created_at DESC")
     result: list[ProjectOut] = []
     for row in rows:
@@ -371,12 +434,14 @@ async def list_projects() -> list[ProjectOut]:
             (row["id"],),
         )
         latest = row_to_render(latest_row) if latest_row else None
-        result.append(_row_to_project(row, latest_render=latest))
+        active_job = await runner.get_active_job_for_project(row["id"])
+        result.append(_row_to_project(row, latest_render=latest, active_job=active_job))
     return result
 
 
 @router.post("", status_code=201)
 async def upload_project(
+    request: Request,
     file: Annotated[UploadFile, File()],
     name: Annotated[str | None, Form()] = None,
     auto_enhance: Annotated[bool, Form()] = False,
@@ -403,9 +468,17 @@ async def upload_project(
     with source_path.open("wb") as out:
         shutil.copyfileobj(file.file, out)
 
+    if await request.is_disconnected():
+        shutil.rmtree(project_dir, ignore_errors=True)
+        raise HTTPException(status_code=499, detail="Client closed request")
+
     source_hash = sha256_file(source_path)
     if not (auto_enhance and input_type == "vocal_only"):
         await _copy_cached_stems_if_present(source_hash, stems_dir)
+
+    if await request.is_disconnected():
+        shutil.rmtree(project_dir, ignore_errors=True)
+        raise HTTPException(status_code=499, detail="Client closed request")
 
     display_name = (name or Path(file.filename).stem).strip()[:100] or "Untitled Song"
     now = utc_now_iso()
@@ -446,22 +519,27 @@ async def upload_project(
             else "Queued for stem separation & vocal analysis"
         ),
         require_gpu_lock=True,
+        title=display_name,
+        auto_enhance=auto_enhance,
     )
     row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
     assert row is not None
     return {
-        "project": _row_to_project(row).model_dump(),
+        "project": _row_to_project(row, active_job=job).model_dump(),
         "job": job.model_dump(),
     }
 
 
 @router.post("/youtube", status_code=201)
-async def import_youtube_project(payload: YouTubeImportRequest) -> dict[str, Any]:
+async def import_youtube_project(request: Request, payload: YouTubeImportRequest) -> dict[str, Any]:
     """Import a song directly from a YouTube URL, then separate stems and analyze vocals."""
     try:
         canonical_url, video_id = validate_youtube_url(payload.url)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if await request.is_disconnected():
+        raise HTTPException(status_code=499, detail="Client closed request")
 
     settings = get_settings()
     project_id = uuid.uuid4().hex[:10]
@@ -516,11 +594,13 @@ async def import_youtube_project(payload: YouTubeImportRequest) -> dict[str, Any
             else "Queued for YouTube audio download"
         ),
         require_gpu_lock=True,
+        title=initial_name,
+        auto_enhance=payload.auto_enhance,
     )
     row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
     assert row is not None
     return {
-        "project": _row_to_project(row).model_dump(),
+        "project": _row_to_project(row, active_job=job).model_dump(),
         "job": job.model_dump(),
     }
 
@@ -541,7 +621,12 @@ async def get_project(project_id: str) -> ProjectDetailOut:
     )
     segments = [row_to_segment(s) for s in seg_rows]
     renders = [row_to_render(r) for r in render_rows]
-    base = _row_to_project(row, latest_render=renders[0] if renders else None)
+    active_job = await get_job_runner().get_active_job_for_project(project_id)
+    base = _row_to_project(
+        row,
+        latest_render=renders[0] if renders else None,
+        active_job=active_job,
+    )
     return ProjectDetailOut(**base.model_dump(), segments=segments, renders=renders)
 
 
@@ -550,10 +635,25 @@ async def delete_project(project_id: str) -> None:
     row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
     if row is None:
         raise HTTPException(status_code=404, detail="Project not found.")
+    runner = get_job_runner()
+    await runner.cancel_project_jobs(project_id)
     await execute_write("DELETE FROM projects WHERE id = ?", (project_id,))
+    # Re-cancel in case a render/remix submit raced between the initial cancel and DELETE.
+    await runner.cancel_project_jobs(project_id)
     project_dir = get_settings().projects_dir / project_id
-    if project_dir.exists():
-        shutil.rmtree(project_dir, ignore_errors=True)
+    pending = await runner.wait_for_project_tasks(project_id, timeout=2.0)
+    if not pending:
+        if project_dir.exists():
+            shutil.rmtree(project_dir, ignore_errors=True)
+    else:
+        async def _deferred_rmtree(tasks: list[asyncio.Task[None]], target: Path) -> None:
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if target.exists():
+                shutil.rmtree(target, ignore_errors=True)
+
+        cleanup_task = asyncio.create_task(_deferred_rmtree(pending, project_dir))
+        _CLEANUP_TASKS.add(cleanup_task)
+        cleanup_task.add_done_callback(_CLEANUP_TASKS.discard)
 
 
 @router.post("/{project_id}/reanalyze", response_model=ProjectDetailOut)

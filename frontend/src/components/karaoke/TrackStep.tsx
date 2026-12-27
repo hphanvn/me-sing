@@ -1,6 +1,7 @@
 import { ArrowRight, ChevronDown, Link2, UploadCloud } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
+import { useJobs } from "../../jobs";
 import type { KaraokeTrackInfo, ScaleMode } from "../../types";
 import { KEY_OPTIONS, formatTime } from "../../types";
 import { StudioProgressBar } from "../StudioProgress";
@@ -24,12 +25,20 @@ export function TrackStep({
   onNext,
   t,
 }: TrackStepProps) {
+  const { beginClientUpload } = useJobs();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   const [youtubeUrl, setYoutubeUrl] = useState("");
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [showOverride, setShowOverride] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+    };
+  }, []);
 
   const handleYoutubeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -37,13 +46,23 @@ export function TrackStep({
     if (!trimmed) return;
     setBusy(true);
     setError(null);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const endUpload = beginClientUpload(trimmed, "/karaoke", controller);
     try {
-      const prepared = await api.prepareKaraokeTrack({ youtubeUrl: trimmed });
+      const prepared = await api.prepareKaraokeTrack({
+        youtubeUrl: trimmed,
+        signal: controller.signal,
+      });
       onTrackReady(prepared);
       setYoutubeUrl("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to prepare YouTube track.");
+      if (!(err instanceof Error && err.name === "AbortError")) {
+        setError(err instanceof Error ? err.message : "Failed to prepare YouTube track.");
+      }
     } finally {
+      endUpload();
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
       setBusy(false);
     }
   };
@@ -51,12 +70,19 @@ export function TrackStep({
   const handleFile = async (file: File) => {
     setBusy(true);
     setError(null);
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    const endUpload = beginClientUpload(file.name, "/karaoke", controller);
     try {
-      const prepared = await api.prepareKaraokeTrack({ file });
+      const prepared = await api.prepareKaraokeTrack({ file, signal: controller.signal });
       onTrackReady(prepared);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to analyze backing track.");
+      if (!(err instanceof Error && err.name === "AbortError")) {
+        setError(err instanceof Error ? err.message : "Failed to analyze backing track.");
+      }
     } finally {
+      endUpload();
+      if (uploadAbortRef.current === controller) uploadAbortRef.current = null;
       setBusy(false);
     }
   };
@@ -149,6 +175,7 @@ export function TrackStep({
               stageTitle={t.preparingTrack}
               subtitle={t.preparingTrackHint}
               resetKey="track-prepare"
+              onCancel={() => uploadAbortRef.current?.abort()}
               t={t}
             />
           </div>
