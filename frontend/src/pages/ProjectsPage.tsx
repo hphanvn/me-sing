@@ -1,9 +1,12 @@
-import { ArrowRight, Link2, Music, Sparkles, Trash2, UploadCloud } from "lucide-react";
+import { ArrowRight, Link2, Music, Pause, Play, Sparkles, Trash2, UploadCloud } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { api, subscribeToJob } from "../api/client";
+import type { PlayerTrack, PlayerTrackVariant } from "../audio";
+import { useAudioPlayer } from "../audio";
 import { VOCAL_STYLE_PRESETS } from "../components/karaoke/StudioControls";
 import { RenderProgress } from "../components/RenderProgress";
+import { StudioProgressBar } from "../components/StudioProgress";
 import type {
   EnhanceInputType,
   JobStatus,
@@ -23,8 +26,53 @@ interface ProjectsPageProps {
   t: Record<string, string>;
 }
 
+function buildProjectTrack(p: ProjectSummary, t: Record<string, string>): PlayerTrack {
+  const variants: PlayerTrackVariant[] = [];
+  if (p.latest_render) {
+    variants.push({
+      id: "mix",
+      label: t.sourceMix || "Mix",
+      url: p.latest_render.audio_url,
+      downloadUrl: p.latest_render.download_url,
+    });
+  }
+  variants.push({
+    id: "original",
+    label: t.sourceOriginal || "Original",
+    url: p.original_audio_url,
+  });
+  if (p.vocals_audio_url) {
+    variants.push({
+      id: "vocals",
+      label: t.sourceVocals || "Vocals",
+      url: p.vocals_audio_url,
+    });
+  }
+  if (p.instrumental_audio_url) {
+    variants.push({
+      id: "instrumental",
+      label: t.sourceInstrumental || "Instrumental",
+      url: p.instrumental_audio_url,
+    });
+  }
+  const activeVar = p.latest_render ? "mix" : "original";
+  const defaultVariant = variants.find((v) => v.id === activeVar) ?? variants[0];
+  return {
+    id: p.id,
+    projectId: p.id,
+    title: p.name,
+    subtitle: p.latest_render ? p.latest_render.label : t.sourceOriginal || "Original",
+    url: defaultVariant.url,
+    downloadUrl: defaultVariant.downloadUrl,
+    durationSec: p.duration_sec,
+    variants,
+    activeVariantId: activeVar,
+  };
+}
+
 export function ProjectsPage({ t }: ProjectsPageProps) {
   const navigate = useNavigate();
+  const { currentTrack, isPlaying, playQueue, togglePlay, pruneTracks } = useAudioPlayer();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const unsubJobRef = useRef<(() => void) | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
@@ -135,6 +183,7 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
     try {
       await api.deleteProject(id);
       setProjects((prev) => prev.filter((p) => p.id !== id));
+      pruneTracks((tr) => tr.projectId === id);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not delete project");
     }
@@ -150,21 +199,6 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
     if (nextIdx >= 0) {
       e.preventDefault();
       setVocalStyle(VOCAL_STYLE_PRESETS[nextIdx].id);
-      const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
-      buttons?.[nextIdx]?.focus();
-    }
-  };
-
-  const handleInputTypeKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, idx: number) => {
-    let nextIdx = -1;
-    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-      nextIdx = (idx + 1) % INPUT_TYPE_OPTIONS.length;
-    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-      nextIdx = (idx - 1 + INPUT_TYPE_OPTIONS.length) % INPUT_TYPE_OPTIONS.length;
-    }
-    if (nextIdx >= 0) {
-      e.preventDefault();
-      setInputType(INPUT_TYPE_OPTIONS[nextIdx].id);
       const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
       buttons?.[nextIdx]?.focus();
     }
@@ -202,19 +236,9 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
           borderColor: dragOver ? "var(--accent)" : "var(--border-strong)",
         }}
       >
-        <div
-          className="w-12 h-12 rounded-2xl mx-auto flex items-center justify-center"
-          style={{ backgroundColor: "var(--surface-soft)" }}
-        >
-          {quickEnhance ? (
-            <Sparkles className="w-6 h-6" style={{ color: "var(--accent)" }} />
-          ) : (
-            <UploadCloud className="w-6 h-6" style={{ color: "var(--accent)" }} />
-          )}
-        </div>
-        <div className="space-y-1">
-          <h1 className="text-lg font-semibold tracking-tight">{t.uploadSong}</h1>
-          <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
+        <div className="space-y-1.5">
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight">{t.uploadSong}</h1>
+          <p className="text-sm max-w-md mx-auto" style={{ color: "var(--ink-secondary)" }}>
             {t.dropAudio}
           </p>
         </div>
@@ -263,7 +287,7 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
           </div>
 
           {quickEnhance && (
-            <div className="space-y-2.5 pt-1">
+            <div className="space-y-3 pt-1">
               <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
                 {t.quickEnhanceHint}
               </p>
@@ -295,33 +319,26 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
                   );
                 })}
               </div>
-              <div
-                className="flex flex-wrap items-center justify-center gap-1.5"
-                role="radiogroup"
-                aria-label={t.inputTypeLabel}
-              >
-                {INPUT_TYPE_OPTIONS.map((opt, idx) => {
-                  const active = inputType === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      tabIndex={active ? 0 : -1}
-                      onClick={() => setInputType(opt.id)}
-                      onKeyDown={(e) => handleInputTypeKeyDown(e, idx)}
-                      className="vs-press px-2.5 py-1 rounded-full text-[11px] font-medium cursor-pointer"
-                      style={{
-                        backgroundColor: active ? "var(--card)" : "transparent",
-                        color: active ? "var(--ink-primary)" : "var(--ink-muted)",
-                        border: `1px solid ${active ? "var(--border-strong)" : "var(--border-hairline)"}`,
-                      }}
-                    >
+              <div className="flex items-center justify-center gap-2">
+                <label
+                  htmlFor="quick-enhance-input-type"
+                  className="text-xs font-medium shrink-0"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  {t.inputTypeLabel}
+                </label>
+                <select
+                  id="quick-enhance-input-type"
+                  value={inputType}
+                  onChange={(e) => setInputType(e.target.value as EnhanceInputType)}
+                  className="vs-input px-2.5 py-1.5 text-xs font-medium max-w-[220px]"
+                >
+                  {INPUT_TYPE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
                       {t[opt.labelKey]}
-                    </button>
-                  );
-                })}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
           )}
@@ -344,7 +361,7 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
           onClick={() => fileInputRef.current?.click()}
           className="vs-btn-primary px-6 py-2.5 text-sm inline-flex items-center gap-2 cursor-pointer"
         >
-          {quickEnhance && <Sparkles className="w-4 h-4" />}
+          {quickEnhance ? <Sparkles className="w-4 h-4" /> : <UploadCloud className="w-4 h-4" />}
           {uploading
             ? t.uploading
             : quickEnhance
@@ -401,9 +418,20 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
         </div>
       )}
 
+      {(uploading || importingYoutube) && (
+        <StudioProgressBar
+          compact
+          indeterminate
+          stageTitle={importingYoutube ? t.progressYoutubeConnecting : t.progressUploadingTitle}
+          resetKey={importingYoutube ? "yt-connect" : "file-upload"}
+          t={t}
+        />
+      )}
+
       <RenderProgress
         job={activeJob}
         autoEnhance={activeJobEnhanced}
+        t={t}
         onDismiss={() => {
           setActiveJob(null);
           setActiveJobEnhanced(false);
@@ -412,72 +440,146 @@ export function ProjectsPage({ t }: ProjectsPageProps) {
 
       {/* Project List */}
       <section className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 className="text-base font-semibold tracking-tight">{t.projects}</h2>
-          <span className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
-            {projects.length} {t.songsCount}
-          </span>
-        </div>
-
-        {projects.length === 0 ? (
-          <div className="vs-card p-8 text-center">
-            <p className="text-sm" style={{ color: "var(--ink-muted)" }}>
-              {t.noProjects}
-            </p>
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            {projects.map((p) => (
-              <div key={p.id} className="vs-card p-4 flex items-center justify-between gap-3">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div
-                    className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
-                    style={{ backgroundColor: "var(--surface-soft)" }}
-                  >
-                    <Music className="w-5 h-5" style={{ color: "var(--accent)" }} />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="font-semibold text-sm truncate">{p.name}</div>
-                    <div className="text-xs tabular-nums mt-0.5" style={{ color: "var(--ink-muted)" }}>
-                      {p.status === "ready"
-                        ? `${formatTime(p.duration_sec)}${p.median_f0_hz ? ` · ~${Math.round(p.median_f0_hz)} Hz` : ""}`
-                        : p.status}
-                      {p.latest_render ? ` · ${p.latest_render.label}` : ""}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <Link
-                    to={`/projects/${p.id}`}
-                    state={
-                      p.latest_render?.mode === "enhance"
-                        ? {
-                            initialMode: "enhance",
-                            initialSource: "mix",
-                            initialRenderId: p.latest_render.id,
-                          }
-                        : undefined
-                    }
-                    className="vs-btn-secondary px-3.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
-                  >
-                    {t.openStudio}
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </Link>
-                  <button
-                    type="button"
-                    onClick={() => void handleDelete(p.id)}
-                    aria-label={`Delete ${p.name}`}
-                    className="p-2 rounded-lg hover:opacity-80 cursor-pointer"
-                    style={{ color: "var(--ink-muted)" }}
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+        {(() => {
+          const readyProjects = projects.filter((item) => item.status === "ready");
+          const readyQueue = readyProjects.map((item) => buildProjectTrack(item, t));
+          return (
+            <>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-base font-semibold tracking-tight">{t.projects}</h2>
+                <div className="flex items-center gap-2.5">
+                  {readyQueue.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => playQueue(readyQueue, 0)}
+                      className="vs-btn-secondary px-3 py-1 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Play className="w-3 h-3 fill-current" />
+                      {t.playAllBtn}
+                    </button>
+                  )}
+                  <span className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                    {projects.length} {t.songsCount}
+                  </span>
                 </div>
               </div>
-            ))}
-          </div>
-        )}
+
+              {projects.length === 0 ? (
+                <div className="vs-card p-8 text-center">
+                  <p className="text-sm" style={{ color: "var(--ink-muted)" }}>
+                    {t.noProjects}
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {projects.map((p) => {
+                    const isBusy = p.status === "processing" || p.status === "pending";
+                    const readyIdx = readyProjects.findIndex((item) => item.id === p.id);
+                    const isCurrent = currentTrack?.id === p.id;
+                    const isTrackPlaying = isCurrent && isPlaying;
+                    return (
+                      <div key={p.id} className="vs-card p-4 flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          {readyIdx >= 0 ? (
+                            <button
+                              type="button"
+                              aria-label={`${isTrackPlaying ? t.playerPauseTrack : t.playerPlayTrack} ${p.name}`}
+                              aria-pressed={isTrackPlaying}
+                              onClick={() => {
+                                if (isCurrent) togglePlay();
+                                else playQueue(readyQueue, readyIdx);
+                              }}
+                              className="vs-press w-10 h-10 rounded-xl flex items-center justify-center shrink-0 cursor-pointer"
+                              style={{
+                                backgroundColor: isCurrent ? "var(--accent)" : "var(--surface-soft)",
+                                color: isCurrent ? "var(--accent-ink)" : "var(--accent)",
+                              }}
+                            >
+                              {isTrackPlaying ? (
+                                <Pause className="w-4 h-4 fill-current" />
+                              ) : (
+                                <Play className="w-4 h-4 fill-current ml-0.5" />
+                              )}
+                            </button>
+                          ) : (
+                            <div
+                              className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0"
+                              style={{ backgroundColor: "var(--surface-soft)" }}
+                            >
+                              <Music className="w-5 h-5" style={{ color: "var(--accent)" }} />
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="font-semibold text-sm truncate">{p.name}</div>
+                            {isBusy ? (
+                              <div className="flex items-center gap-2">
+                                <div
+                                  role="progressbar"
+                                  aria-label={`${p.name}: ${t.progressWorkingLabel}`}
+                                  aria-valuemin={0}
+                                  aria-valuemax={100}
+                                  className="vs-progress-track vs-progress-track-sm flex-1 max-w-[140px]"
+                                >
+                                  <div
+                                    className="vs-progress-fill"
+                                    data-status="running"
+                                    data-active="true"
+                                    data-indeterminate="true"
+                                  />
+                                </div>
+                                <span
+                                  className="text-[11px] font-medium shrink-0"
+                                  style={{ color: "var(--ink-muted)" }}
+                                >
+                                  {t.progressWorkingLabel}
+                                </span>
+                              </div>
+                            ) : (
+                              <div className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                                {p.status === "ready"
+                                  ? `${formatTime(p.duration_sec)}${p.median_f0_hz ? ` · ~${Math.round(p.median_f0_hz)} Hz` : ""}`
+                                  : p.status}
+                                {p.latest_render ? ` · ${p.latest_render.label}` : ""}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <Link
+                            to={`/projects/${p.id}`}
+                            state={
+                              p.latest_render?.mode === "enhance"
+                                ? {
+                                    initialMode: "enhance",
+                                    initialSource: "mix",
+                                    initialRenderId: p.latest_render.id,
+                                  }
+                                : undefined
+                            }
+                            className="vs-btn-secondary px-3.5 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                          >
+                            {t.openStudio}
+                            <ArrowRight className="w-3.5 h-3.5 hidden sm:inline" />
+                          </Link>
+                          <button
+                            type="button"
+                            onClick={() => void handleDelete(p.id)}
+                            aria-label={`Delete ${p.name}`}
+                            className="p-2 rounded-lg hover:opacity-80 cursor-pointer"
+                            style={{ color: "var(--ink-muted)" }}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          );
+        })()}
       </section>
     </div>
   );

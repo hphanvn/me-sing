@@ -1,58 +1,82 @@
-import { AlertCircle, CheckCircle2, Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { JobStage, JobStatus } from "../types";
+import type { StageMilestone } from "./StudioProgress";
+import { StudioProgressBar } from "./StudioProgress";
 
-const SEPARATE_STAGES: { key: JobStage; label: string }[] = [
-  { key: "separating", label: "Separating" },
-  { key: "dereverb", label: "De-Reverb" },
-  { key: "analyzing", label: "Analyzing" },
-  { key: "done", label: "Ready" },
+interface StageDef {
+  key: JobStage;
+  label: string;
+  labelKey: string;
+}
+
+const SEPARATE_STAGES: StageDef[] = [
+  { key: "separating", label: "Separate", labelKey: "stageShortSeparating" },
+  { key: "dereverb", label: "De-Reverb", labelKey: "stageShortDereverb" },
+  { key: "analyzing", label: "Analyze", labelKey: "stageShortAnalyzing" },
+  { key: "done", label: "Ready", labelKey: "stageShortDone" },
 ];
 
-const YOUTUBE_SEPARATE_STAGES: { key: JobStage; label: string }[] = [
-  { key: "downloading", label: "Downloading" },
+const YOUTUBE_SEPARATE_STAGES: StageDef[] = [
+  { key: "downloading", label: "Download", labelKey: "stageShortDownloading" },
   ...SEPARATE_STAGES,
 ];
 
-const RENDER_STAGES: { key: JobStage; label: string }[] = [
-  { key: "converting", label: "Converting" },
-  { key: "mixing", label: "Mastering FX" },
-  { key: "done", label: "Done" },
+const RENDER_STAGES: StageDef[] = [
+  { key: "converting", label: "Convert", labelKey: "stageShortConverting" },
+  { key: "mixing", label: "Master", labelKey: "stageShortMastering" },
+  { key: "done", label: "Ready", labelKey: "stageShortDone" },
 ];
 
-const ENHANCE_STAGES: { key: JobStage; label: string }[] = [
-  { key: "converting", label: "Converting" },
-  { key: "separating", label: "Separating" },
-  { key: "sync_cleanup", label: "Cleanup" },
-  { key: "analyzing", label: "Analyzing" },
-  { key: "pitch_correction", label: "Pitch Polish" },
-  { key: "studio_mix", label: "Studio Mix" },
-  { key: "exporting", label: "Exporting" },
-  { key: "done", label: "Done" },
+const ENHANCE_STAGES: StageDef[] = [
+  { key: "converting", label: "Convert", labelKey: "stageShortConverting" },
+  { key: "separating", label: "Separate", labelKey: "stageShortSeparating" },
+  { key: "analyzing", label: "Analyze", labelKey: "stageShortAnalyzing" },
+  { key: "sync_cleanup", label: "Clean", labelKey: "stageShortCleanup" },
+  { key: "pitch_correction", label: "Pitch", labelKey: "stageShortPitch" },
+  { key: "studio_mix", label: "Mix", labelKey: "stageShortMix" },
+  { key: "exporting", label: "Export", labelKey: "stageShortExport" },
+  { key: "done", label: "Ready", labelKey: "stageShortDone" },
 ];
 
-const AUTO_ENHANCE_STAGES: { key: JobStage; label: string }[] = [
-  { key: "separating", label: "Separating" },
-  { key: "analyzing", label: "Analyzing" },
-  { key: "sync_cleanup", label: "Cleanup" },
-  { key: "pitch_correction", label: "Pitch Polish" },
-  { key: "studio_mix", label: "Studio Mix" },
-  { key: "exporting", label: "Exporting" },
-  { key: "done", label: "Done" },
+const AUTO_ENHANCE_STAGES: StageDef[] = [
+  { key: "separating", label: "Separate", labelKey: "stageShortSeparating" },
+  { key: "analyzing", label: "Analyze", labelKey: "stageShortAnalyzing" },
+  { key: "sync_cleanup", label: "Clean", labelKey: "stageShortCleanup" },
+  { key: "pitch_correction", label: "Pitch", labelKey: "stageShortPitch" },
+  { key: "studio_mix", label: "Mix", labelKey: "stageShortMix" },
+  { key: "exporting", label: "Export", labelKey: "stageShortExport" },
+  { key: "done", label: "Ready", labelKey: "stageShortDone" },
 ];
 
-const YOUTUBE_AUTO_ENHANCE_STAGES: { key: JobStage; label: string }[] = [
-  { key: "downloading", label: "Downloading" },
+const YOUTUBE_AUTO_ENHANCE_STAGES: StageDef[] = [
+  { key: "downloading", label: "Download", labelKey: "stageShortDownloading" },
   ...AUTO_ENHANCE_STAGES,
 ];
+
+const STAGE_HEADLINE_KEYS: Record<JobStage, string> = {
+  queued: "stageQueued",
+  downloading: "stageDownloading",
+  converting: "stageConverting",
+  separating: "stageSeparating",
+  dereverb: "stageDereverb",
+  analyzing: "stageAnalyzing",
+  sync_cleanup: "stageSyncCleanup",
+  pitch_correction: "stagePitchCorrection",
+  mixing: "stageMixing",
+  studio_mix: "stageStudioMix",
+  exporting: "stageExporting",
+  done: "stageDone",
+  error: "stageError",
+};
 
 interface RenderProgressProps {
   job: JobStatus | null;
   autoEnhance?: boolean;
   onDismiss?: () => void;
+  t?: Record<string, string>;
 }
 
-export function RenderProgress({ job, autoEnhance = false, onDismiss }: RenderProgressProps) {
+export function RenderProgress({ job, autoEnhance = false, onDismiss, t }: RenderProgressProps) {
   const [highWater, setHighWater] = useState<{ jobId: string; idx: number }>({
     jobId: "",
     idx: -1,
@@ -61,7 +85,7 @@ export function RenderProgress({ job, autoEnhance = false, onDismiss }: RenderPr
   const isAutoEnhanceIngest = Boolean(
     job && autoEnhance && (job.job_type === "separate" || job.job_type === "import_youtube")
   );
-  const stages = !job
+  const stageDefs = !job
     ? RENDER_STAGES
     : job.job_type === "render_enhance"
       ? ENHANCE_STAGES
@@ -82,7 +106,7 @@ export function RenderProgress({ job, autoEnhance = false, onDismiss }: RenderPr
       : isAutoEnhanceIngest && job.stage === "converting"
         ? "analyzing"
         : job.stage;
-  const rawIdx = job ? stages.findIndex((s) => s.key === rawStageKey) : -1;
+  const rawIdx = job ? stageDefs.findIndex((s) => s.key === rawStageKey) : -1;
   const jobId = job?.id ?? "";
 
   useEffect(() => {
@@ -102,90 +126,47 @@ export function RenderProgress({ job, autoEnhance = false, onDismiss }: RenderPr
 
   const activeIdx =
     highWater.jobId === job.id ? Math.max(highWater.idx, rawIdx) : rawIdx;
-  const pct = Math.round(job.progress * 100);
-  const isError = job.status === "error";
-  const isDone = job.status === "done";
+  const status = job.status === "error" ? "error" : job.status === "done" ? "done" : "running";
+  const stages: StageMilestone[] = stageDefs.map((s) => ({
+    key: s.key,
+    label: t?.[s.labelKey] || s.label,
+  }));
+  const isVoiceRender =
+    job.job_type === "render_solo" ||
+    job.job_type === "render_duet" ||
+    job.job_type === "remix";
+  const isStemIngest =
+    !isAutoEnhanceIngest &&
+    (job.job_type === "separate" || job.job_type === "import_youtube");
+  const headlineKey =
+    isVoiceRender && job.stage === "converting"
+      ? "stageConvertingVoice"
+      : isStemIngest && job.stage === "analyzing"
+        ? "stageAnalyzingVocals"
+        : STAGE_HEADLINE_KEYS[job.stage];
+  const stageTitle =
+    status === "error"
+      ? t?.processingFailedTitle || "Processing failed"
+      : t?.[headlineKey] || job.message || job.stage;
+  const isEnglishUi = !t || t.progressCompleteLabel === "Complete";
+  const subtitle =
+    status === "error"
+      ? job.error_message || job.message
+      : status === "running" && isEnglishUi
+        ? job.message
+        : undefined;
 
   return (
-    <div
-      className="vs-card p-4 space-y-3"
-      role="status"
-      aria-live="polite"
-    >
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 min-w-0">
-          {isError ? (
-            <AlertCircle className="w-4 h-4 shrink-0" style={{ color: "var(--danger)" }} />
-          ) : isDone ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0" style={{ color: "var(--success)" }} />
-          ) : (
-            <Loader2
-              className="w-4 h-4 shrink-0 animate-spin"
-              style={{ color: "var(--accent)" }}
-            />
-          )}
-          <span className="text-sm font-medium truncate">
-            {isError ? job.error_message || job.message : job.message}
-          </span>
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
-          <span className="text-xs font-medium tabular-nums" style={{ color: "var(--ink-secondary)" }}>
-            {pct}%
-          </span>
-          {(isDone || isError) && onDismiss && (
-            <button
-              type="button"
-              onClick={onDismiss}
-              className="text-xs px-2 py-0.5 vs-btn-secondary"
-            >
-              Close
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div
-        className="h-1.5 w-full rounded-full overflow-hidden"
-        style={{ backgroundColor: "var(--surface-soft)" }}
-      >
-        <div
-          className="h-full rounded-full transition-all duration-200"
-          style={{
-            width: `${Math.max(4, pct)}%`,
-            backgroundColor: isError
-              ? "var(--danger)"
-              : isDone
-                ? "var(--success)"
-                : "var(--accent)",
-          }}
-        />
-      </div>
-
-      <div className="flex items-center gap-2 flex-wrap">
-        {stages.map((st, idx) => {
-          const completed = isDone || (activeIdx >= 0 && idx < activeIdx);
-          const current = !isDone && !isError && idx === activeIdx;
-          return (
-            <span
-              key={st.key}
-              className="text-xs px-2.5 py-0.5 rounded-full tabular-nums"
-              style={{
-                backgroundColor: current
-                  ? "color-mix(in srgb, var(--accent) 18%, transparent)"
-                  : "var(--surface-soft)",
-                color: current
-                  ? "var(--accent)"
-                  : completed
-                    ? "var(--success)"
-                    : "var(--ink-muted)",
-                fontWeight: current ? 600 : 500,
-              }}
-            >
-              {st.label}
-            </span>
-          );
-        })}
-      </div>
-    </div>
+    <StudioProgressBar
+      stageTitle={stageTitle}
+      subtitle={subtitle}
+      progress={job.progress}
+      status={status}
+      stages={stages}
+      activeStageIdx={activeIdx}
+      resetKey={job.id}
+      onDismiss={status !== "running" ? onDismiss : undefined}
+      t={t}
+    />
   );
 }

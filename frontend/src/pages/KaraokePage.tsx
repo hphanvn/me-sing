@@ -246,47 +246,91 @@ export function KaraokePage({ t }: KaraokePageProps) {
       </div>
 
       <div hidden={mode !== "youtube"} className="space-y-6">
-        <nav aria-label="Karaoke Studio steps" className="relative grid grid-cols-4 sm:flex sm:items-center sm:justify-between gap-1 sm:gap-2 pb-1">
-          <div
-            aria-hidden="true"
-            className="hidden sm:block absolute left-6 right-6 top-4 h-px pointer-events-none"
-            style={{ backgroundColor: "var(--border-hairline)" }}
-          />
-          {steps.map((s) => {
-            const active = step === s.num;
-            const done = s.completed && !active;
-            return (
-              <button
+        <nav aria-label="Karaoke Studio steps" className="space-y-2 pb-1">
+          {/* Mobile 4-segment workflow progress bar */}
+          <div className="grid grid-cols-4 gap-1.5 sm:hidden" aria-hidden="true">
+            {steps.map((s) => (
+              <span
                 key={s.num}
-                type="button"
-                disabled={!s.enabled}
-                onClick={() => setStep(s.num)}
-                className="vs-press relative z-10 flex flex-col sm:flex-row items-center gap-1.5 sm:gap-2 px-1 sm:px-2.5 py-1 rounded-full disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer min-w-0"
-                style={{ backgroundColor: "var(--canvas)" }}
-              >
-                <span
-                  className="w-7 h-7 rounded-full flex items-center justify-center text-xs font-mono font-semibold tabular-nums shrink-0"
-                  style={{
-                    backgroundColor: active
-                      ? "var(--accent)"
-                      : done
-                        ? "var(--accent-soft)"
-                        : "var(--surface-soft)",
-                    color: active ? "var(--accent-ink)" : done ? "var(--accent)" : "var(--ink-muted)",
-                    border: `1px solid ${active || done ? "transparent" : "var(--border-hairline)"}`,
-                  }}
+                className="h-1.5 rounded-full transition-colors duration-200"
+                style={{
+                  backgroundColor:
+                    s.num < step || (s.completed && s.num !== step)
+                      ? "var(--success)"
+                      : s.num === step
+                        ? "var(--accent)"
+                        : "var(--progress-track)",
+                }}
+              />
+            ))}
+          </div>
+
+          <div className="relative grid grid-cols-4 sm:flex sm:items-center sm:justify-between gap-1 sm:gap-2">
+            {/* Desktop continuous progress rail */}
+            <div
+              aria-hidden="true"
+              className="hidden sm:block absolute left-6 right-6 top-[16px] h-1 rounded-full overflow-hidden pointer-events-none"
+              style={{ backgroundColor: "var(--progress-track)" }}
+            >
+              <div
+                className="h-full rounded-full"
+                style={{
+                  width: `${Math.round(((step - 1) / 3) * 100)}%`,
+                  background: "linear-gradient(90deg, var(--success) 0%, var(--accent) 100%)",
+                  transition: "width calc(380ms / var(--fg-rate)) var(--fg-curve)",
+                }}
+              />
+            </div>
+
+            {steps.map((s) => {
+              const active = step === s.num;
+              const done = s.completed && !active;
+              return (
+                <button
+                  key={s.num}
+                  type="button"
+                  disabled={!s.enabled}
+                  aria-current={active ? "step" : undefined}
+                  onClick={() => setStep(s.num)}
+                  className="vs-press relative z-10 flex flex-col sm:flex-row items-center gap-1.5 sm:gap-2 px-1 sm:px-2.5 py-1 rounded-full disabled:cursor-not-allowed cursor-pointer min-w-0"
+                  style={{ backgroundColor: "var(--canvas)" }}
                 >
-                  {done ? <Check className="w-3.5 h-3.5" strokeWidth={2.5} /> : s.num}
-                </span>
-                <span
-                  className="text-[11px] sm:text-xs font-medium text-center leading-tight sm:whitespace-nowrap max-w-full"
-                  style={{ color: active ? "var(--ink-primary)" : "var(--ink-secondary)" }}
-                >
-                  {s.label}
-                </span>
-              </button>
-            );
-          })}
+                  <span
+                    className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-mono font-semibold tabular-nums shrink-0 ${
+                      active ? "vs-step-dot-active" : ""
+                    }`}
+                    style={{
+                      backgroundColor: active
+                        ? "var(--accent)"
+                        : done
+                          ? "var(--success)"
+                          : "var(--surface-soft)",
+                      color: active
+                        ? "var(--accent-ink)"
+                        : done
+                          ? "var(--success-ink)"
+                          : "var(--ink-muted)",
+                      border: `1px solid ${active || done ? "transparent" : "var(--border-hairline)"}`,
+                    }}
+                  >
+                    {done ? <Check className="w-3.5 h-3.5" strokeWidth={2.5} aria-hidden="true" /> : s.num}
+                  </span>
+                  <span
+                    className="text-[11px] sm:text-xs font-medium text-center leading-tight sm:whitespace-nowrap max-w-full"
+                    style={{
+                      color: active
+                        ? "var(--ink-primary)"
+                        : !s.enabled
+                          ? "var(--ink-muted)"
+                          : "var(--ink-secondary)",
+                    }}
+                  >
+                    {s.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
         </nav>
 
         {submitError && !(step === 4 && job?.status === "error") && (

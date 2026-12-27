@@ -1,6 +1,9 @@
-import { AlertTriangle, Loader2, Mic, Mic2, Plus, RotateCcw, Square, Trash2, Upload } from "lucide-react";
+import { AlertTriangle, ChevronDown, Mic, Mic2, Plus, RotateCcw, Square, Trash2, Upload } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
+import { notifyAudioPlay } from "../audio";
+import { StudioAudioPlayer } from "../components/StudioAudioPlayer";
+import { StudioProgressBar } from "../components/StudioProgress";
 import { useWavRecorder } from "../hooks/useWavRecorder";
 import type { HealthInfo, VocalType, VoiceProfile, VoiceSampleAnalysis } from "../types";
 import { formatTimePrecise, VOCAL_TYPE_F0 } from "../types";
@@ -47,6 +50,7 @@ export function VoicesPage({ t }: VoicesPageProps) {
   const sampleInputRef = useRef<HTMLInputElement | null>(null);
   const pthInputRef = useRef<HTMLInputElement | null>(null);
   const indexInputRef = useRef<HTMLInputElement | null>(null);
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -284,12 +288,13 @@ export function VoicesPage({ t }: VoicesPageProps) {
                 </div>
 
                 {v.has_sample && v.sample_audio_url && (
-                  <audio
-                    controls
+                  <StudioAudioPlayer
+                    variant="compact"
                     preload="none"
                     src={v.sample_audio_url}
-                    aria-label={`${v.name} sample preview`}
-                    className="w-full h-9"
+                    title={v.name}
+                    ariaLabel={`${v.name} — ${t.playerSamplePreview}`}
+                    t={t}
                   />
                 )}
               </div>
@@ -391,6 +396,7 @@ export function VoicesPage({ t }: VoicesPageProps) {
                     onClick={() => {
                       lastAnalyzedUrlRef.current = null;
                       cancelPendingAnalysis();
+                      notifyAudioPlay("voice-recorder");
                       void recorder.start();
                     }}
                     className="vs-btn-primary px-4 py-2 text-xs inline-flex items-center gap-1.5 cursor-pointer"
@@ -464,7 +470,13 @@ export function VoicesPage({ t }: VoicesPageProps) {
               )}
 
               {recorder.recording && !recorder.isRecording && (
-                <audio controls src={recorder.recording.objectUrl} className="w-full h-9" />
+                <StudioAudioPlayer
+                  variant="compact"
+                  src={recorder.recording.objectUrl}
+                  title={name.trim() || t.sampleSavedLabel}
+                  ariaLabel={t.playerRecordedSamplePreview}
+                  t={t}
+                />
               )}
 
               {recorder.error && (
@@ -520,10 +532,13 @@ export function VoicesPage({ t }: VoicesPageProps) {
           )}
 
           {analyzing && (
-            <p className="text-xs flex items-center gap-1.5" style={{ color: "var(--ink-muted)" }}>
-              <Loader2 className="w-3.5 h-3.5 animate-spin" style={{ color: "var(--accent)" }} />
-              {t.analyzingSampleLabel}
-            </p>
+            <StudioProgressBar
+              compact
+              indeterminate
+              stageTitle={t.analyzingSampleLabel}
+              resetKey="voice-analyze"
+              t={t}
+            />
           )}
           {!analyzing && analysis && (
             analysis.voiced_ratio >= 0.05 ? (
@@ -539,112 +554,148 @@ export function VoicesPage({ t }: VoicesPageProps) {
           )}
         </div>
 
-        <div className="grid grid-cols-2 gap-3">
-          <div className="space-y-1.5">
-            <label htmlFor="voice-type" className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-              {t.vocalType}
-            </label>
-            <select
-              id="voice-type"
-              value={vocalType}
-              onChange={(e) => handleVocalTypeChange(e.target.value as VocalType)}
-              className="w-full vs-input px-3 py-2 text-sm"
-            >
-              <option value="male_low">{t.maleLow}</option>
-              <option value="male_high">{t.maleHigh}</option>
-              <option value="female_low">{t.femaleLow}</option>
-              <option value="female_high">{t.femaleHigh}</option>
-            </select>
-          </div>
-
-          <div className="space-y-1.5">
-            <label htmlFor="voice-f0" className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
-              {t.baselineF0}
-            </label>
-            <input
-              id="voice-f0"
-              type="number"
-              min={60}
-              max={600}
-              step={1}
-              value={baselineF0}
-              onChange={(e) => {
-                manualPitchRef.current = true;
-                setBaselineF0(Number(e.target.value));
-              }}
-              className="w-full vs-input px-3 py-2 text-sm font-mono tabular-nums"
-            />
-          </div>
-        </div>
-
-        {/* Badge Color */}
-        <div className="space-y-1.5">
-          <span className="text-xs font-medium block" style={{ color: "var(--ink-secondary)" }}>
-            {t.badgeColor}
-          </span>
-          <div className="flex items-center gap-2">
-            {COLOR_SWATCHES.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                aria-label={`Select color ${hex}`}
-                onClick={() => setColor(hex)}
-                className="w-7 h-7 rounded-full transition-transform cursor-pointer"
-                style={{
-                  backgroundColor: hex,
-                  transform: color === hex ? "scale(1.15)" : "scale(1)",
-                  boxShadow: color === hex ? "0 0 0 2px var(--card), 0 0 0 4px var(--accent)" : "none",
-                }}
+        {/* Progressive disclosure: keep secondary tuning/RVC knobs 1 click away */}
+        <details
+          ref={detailsRef}
+          className="vs-well p-3.5 group"
+          onInvalidCapture={() => {
+            if (detailsRef.current) detailsRef.current.open = true;
+          }}
+        >
+          <summary className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs font-medium cursor-pointer list-none select-none rounded-lg">
+            <span style={{ color: "var(--ink-secondary)" }}>{t.voiceFineTuneToggle}</span>
+            <span className="inline-flex items-center gap-2 shrink-0">
+              <span
+                className="w-2.5 h-2.5 rounded-full shrink-0"
+                style={{ backgroundColor: color }}
+                aria-hidden="true"
               />
-            ))}
-          </div>
-        </div>
+              <span className="font-mono tabular-nums whitespace-nowrap" style={{ color: "var(--ink-muted)" }}>
+                {t[VOCAL_TYPE_KEYS[vocalType]]} · {Math.round(baselineF0)} Hz
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 shrink-0 transition-transform duration-150 group-open:rotate-180" style={{ color: "var(--ink-muted)" }} />
+            </span>
+          </summary>
 
-        {/* Saved RVC Defaults */}
-        <div className="grid grid-cols-3 gap-2.5 text-xs pt-1">
-          <label className="space-y-1.5">
-            <span className="font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
-              Index {indexRate.toFixed(2)}
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={indexRate}
-              onChange={(e) => setIndexRate(Number(e.target.value))}
-              className="vs-range"
-            />
-          </label>
-          <label className="space-y-1.5">
-            <span className="font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
-              Protect {protect.toFixed(2)}
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={0.5}
-              step={0.01}
-              value={protect}
-              onChange={(e) => setProtect(Number(e.target.value))}
-              className="vs-range"
-            />
-          </label>
-          <label className="space-y-1.5">
-            <span className="font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
-              RMS {rmsMixRate.toFixed(2)}
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.05}
-              value={rmsMixRate}
-              onChange={(e) => setRmsMixRate(Number(e.target.value))}
-              className="vs-range"
-            />
-          </label>
-        </div>
+          <div className="space-y-4 pt-4">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1.5">
+                <label htmlFor="voice-type" className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                  {t.vocalType}
+                </label>
+                <select
+                  id="voice-type"
+                  value={vocalType}
+                  onChange={(e) => handleVocalTypeChange(e.target.value as VocalType)}
+                  className="w-full vs-input px-3 py-2 text-sm"
+                >
+                  <option value="male_low">{t.maleLow}</option>
+                  <option value="male_high">{t.maleHigh}</option>
+                  <option value="female_low">{t.femaleLow}</option>
+                  <option value="female_high">{t.femaleHigh}</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label htmlFor="voice-f0" className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+                  {t.baselineF0}
+                </label>
+                <input
+                  id="voice-f0"
+                  type="number"
+                  min={60}
+                  max={600}
+                  step={1}
+                  value={baselineF0}
+                  onChange={(e) => {
+                    manualPitchRef.current = true;
+                    setBaselineF0(Number(e.target.value));
+                  }}
+                  className="w-full vs-input px-3 py-2 text-sm font-mono tabular-nums"
+                />
+              </div>
+            </div>
+
+            {/* Badge Color */}
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium block" style={{ color: "var(--ink-secondary)" }}>
+                {t.badgeColor}
+              </span>
+              <div className="flex items-center gap-2">
+                {COLOR_SWATCHES.map((hex) => (
+                  <button
+                    key={hex}
+                    type="button"
+                    aria-label={`Select color ${hex}`}
+                    onClick={() => setColor(hex)}
+                    className="w-7 h-7 rounded-full transition-transform cursor-pointer"
+                    style={{
+                      backgroundColor: hex,
+                      transform: color === hex ? "scale(1.15)" : "scale(1)",
+                      boxShadow: color === hex ? "0 0 0 2px var(--card), 0 0 0 4px var(--accent)" : "none",
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            {/* Saved RVC Defaults */}
+            <div className="grid grid-cols-3 gap-2.5 text-xs pt-1">
+              <label className="space-y-1.5">
+                <span className="font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                  Index {indexRate.toFixed(2)}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={indexRate}
+                  onChange={(e) => setIndexRate(Number(e.target.value))}
+                  className="vs-range"
+                />
+              </label>
+              <label className="space-y-1.5">
+                <span className="font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                  Protect {protect.toFixed(2)}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={0.5}
+                  step={0.01}
+                  value={protect}
+                  onChange={(e) => setProtect(Number(e.target.value))}
+                  className="vs-range"
+                />
+              </label>
+              <label className="space-y-1.5">
+                <span className="font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                  RMS {rmsMixRate.toFixed(2)}
+                </span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={rmsMixRate}
+                  onChange={(e) => setRmsMixRate(Number(e.target.value))}
+                  className="vs-range"
+                />
+              </label>
+            </div>
+          </div>
+        </details>
+
+        {submitting && (
+          <StudioProgressBar
+            compact
+            indeterminate
+            stageTitle={t.savingVoiceProgress}
+            resetKey="voice-save"
+            t={t}
+          />
+        )}
 
         <button
           type="submit"

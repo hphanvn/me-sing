@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
 import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
 import TimelinePlugin from "wavesurfer.js/dist/plugins/timeline.esm.js";
+import { notifyAudioPlay, subscribeAudioPlay } from "../audio";
 import type { Segment, VoiceProfile } from "../types";
 import { formatTime, formatTimePrecise, suggestPitchShift } from "../types";
 import { SegmentInspector } from "./SegmentInspector";
@@ -104,17 +105,18 @@ export function DuetTimeline({
       height: 20,
     });
 
-    const styles = getComputedStyle(document.documentElement);
-    const waveColor = styles.getPropertyValue("--waveform-base").trim() || "#444854";
-    const progressColor = styles.getPropertyValue("--waveform-progress").trim() || "#e38b5b";
+    const readPalette = () => {
+      const styles = getComputedStyle(document.documentElement);
+      const waveColor = styles.getPropertyValue("--waveform-base").trim() || "#444854";
+      const progressColor = styles.getPropertyValue("--waveform-progress").trim() || "#e38b5b";
+      return { waveColor, progressColor, cursorColor: progressColor };
+    };
 
     const ws = WaveSurfer.create({
       container: containerRef.current,
       url: audioUrl,
       height: 112,
-      waveColor,
-      progressColor,
-      cursorColor: progressColor,
+      ...readPalette(),
       cursorWidth: 2,
       barWidth: 2,
       barGap: 1,
@@ -123,11 +125,24 @@ export function DuetTimeline({
       plugins: [regions, timeline],
     });
 
-    ws.on("play", () => setIsPlaying(true));
+    ws.on("play", () => {
+      if (!ws.isPlaying()) return;
+      setIsPlaying(true);
+      notifyAudioPlay("duet-timeline");
+    });
     ws.on("pause", () => setIsPlaying(false));
     ws.on("finish", () => setIsPlaying(false));
     ws.on("timeupdate", (time) => setCurrentTime(time));
     ws.on("ready", (dur) => setDuration(dur));
+
+    const unsubAudioBus = subscribeAudioPlay("duet-timeline", () => {
+      ws.pause();
+    });
+
+    const themeObserver = new MutationObserver(() => {
+      ws.setOptions(readPalette());
+    });
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
 
     regions.on("region-clicked", (region, e) => {
       e.stopPropagation();
@@ -146,6 +161,8 @@ export function DuetTimeline({
     regionsRef.current = regions;
 
     return () => {
+      themeObserver.disconnect();
+      unsubAudioBus();
       ws.destroy();
       wsRef.current = null;
       regionsRef.current = null;

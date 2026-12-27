@@ -20,11 +20,17 @@
   --border-strong: rgba(25, 23, 20, 0.28);
   --shadow-card: 0 1px 2px rgba(25, 23, 20, 0.04), 0 10px 28px -16px rgba(25, 23, 20, 0.1);
   --success: #226f52;
+  --success-ink: #ffffff;
   --warning: #9c5f0f;
   --danger: #b53427;
   --danger-ink: #ffffff;
   --waveform-base: #c3bcb0;
   --waveform-progress: #a63f1a;
+  --progress-track: #dfd9ce;
+  --control-border: #857e72;
+  --progress-tick: rgba(25, 23, 20, 0.22);
+  --progress-fill-end: #b8501c;
+  --progress-glow: rgba(166, 63, 26, 0.22);
 
   /* Tactile motion & optical tokens (Fragma-UI convention) */
   --fg-accent: var(--accent);
@@ -60,11 +66,17 @@
   --border-strong: rgba(244, 242, 238, 0.28);
   --shadow-card: none;
   --success: #56be91;
+  --success-ink: #18120e;
   --warning: #e8af52;
   --danger: #e87268;
   --danger-ink: #18120e;
   --waveform-base: #484d5b;
   --waveform-progress: #e68e5c;
+  --progress-track: #353b4a;
+  --control-border: #747b8a;
+  --progress-tick: rgba(244, 242, 238, 0.22);
+  --progress-fill-end: #f4b17b;
+  --progress-glow: rgba(230, 142, 92, 0.34);
 }
 
 * {
@@ -268,23 +280,151 @@ summary:focus-visible {
   outline-offset: 2px;
 }
 
-/* Animated processing rail */
+/* Sculpted studio progress rail, specular sweep, and 5-bar live equalizer (GPU-only transform/opacity) */
 @keyframes vs-indeterminate {
   0% {
-    transform: translateX(-40%);
+    transform: translateX(-110%);
   }
   100% {
-    transform: translateX(140%);
+    transform: translateX(340%);
   }
 }
 
-.vs-processing-sheen::after {
+@keyframes vs-slide-bar {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+@keyframes vs-eq-bounce {
+  0%, 100% {
+    transform: scaleY(0.32);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+.vs-progress-track {
+  position: relative;
+  height: 12px;
+  width: 100%;
+  border-radius: 9999px;
+  background-color: var(--progress-track);
+  background-clip: padding-box;
+  border: 1px solid var(--control-border);
+  overflow: hidden;
+}
+
+.vs-progress-track-sm {
+  height: 7px;
+}
+
+.vs-progress-tick {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 1px;
+  background-color: var(--progress-tick);
+  pointer-events: none;
+  z-index: 1;
+}
+
+.vs-progress-fill {
+  position: relative;
+  height: 100%;
+  border-radius: 9999px;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--progress-fill-end) 100%);
+  box-shadow: 0 0 12px var(--progress-glow);
+  transition: width calc(420ms / var(--fg-rate)) var(--fg-curve),
+    background-color calc(220ms / var(--fg-rate)) ease-out;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.vs-progress-fill[data-status="done"] {
+  background: var(--success);
+  box-shadow: none;
+}
+
+.vs-progress-fill[data-status="error"] {
+  background: var(--danger);
+  box-shadow: none;
+}
+
+.vs-progress-fill[data-indeterminate="true"] {
+  width: 38% !important;
+  transition: none;
+  animation: vs-slide-bar 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.vs-progress-fill[data-active="true"]::after {
   content: "";
   position: absolute;
   inset: 0;
-  width: 42%;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.35), transparent);
-  animation: vs-indeterminate 1.4s ease-in-out infinite;
+  width: 38%;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.42), transparent);
+  animation: vs-indeterminate 1.55s ease-in-out infinite;
+}
+
+.vs-progress-fill[data-active="true"]:not([data-hide-cap="true"])::before {
+  content: "";
+  position: absolute;
+  right: 1px;
+  top: 1px;
+  bottom: 1px;
+  width: 6px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.vs-progress-track-sm .vs-progress-fill::before {
+  display: none;
+}
+
+.vs-eq-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 14px;
+}
+
+.vs-eq-bar {
+  width: 2.5px;
+  height: 100%;
+  border-radius: 9999px;
+  background-color: var(--accent);
+  transform-origin: center bottom;
+  animation: vs-eq-bounce 0.9s ease-in-out infinite;
+}
+
+.vs-eq-bar:nth-child(2) {
+  animation-delay: 0.16s;
+}
+
+.vs-eq-bar:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+.vs-eq-bar:nth-child(4) {
+  animation-delay: 0.12s;
+}
+
+.vs-eq-bar:nth-child(5) {
+  animation-delay: 0.28s;
+}
+
+.vs-step-dot-active {
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -294,12 +434,29 @@ summary:focus-visible {
   .vs-btn-primary:active,
   .vs-btn-secondary:active,
   .vs-press:active,
-  input[type="range"].vs-range:active::-webkit-slider-thumb {
+  input[type="range"].vs-range:active::-webkit-slider-thumb,
+  input[type="range"].vs-range:active::-moz-range-thumb {
     transform: none;
   }
-  .vs-processing-sheen::after {
+  .vs-progress-fill[data-active="true"]::after {
     animation: none;
     opacity: 0;
+  }
+  .vs-progress-fill[data-indeterminate="true"] {
+    animation: none;
+    width: 100% !important;
+    transform: none;
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--accent) 0 10px,
+      var(--progress-track) 10px 20px
+    );
+    opacity: 1;
+  }
+  .vs-eq-bar {
+    animation: none;
+    transform: scaleY(0.7);
+    opacity: 0.9;
   }
   * {
     transition-property: opacity, background-color, border-color, color !important;
@@ -315,13 +472,175 @@ summary:focus-visible {
   }
 }
 
+/* Opaque Global Studio Audio Player Dock & Custom Scrub/Volume Sliders */
+.vs-player-dock {
+  background-color: var(--card);
+  border-top: 1px solid var(--border-hairline);
+  box-shadow: 0 -6px 24px -12px rgba(25, 23, 20, 0.16);
+}
+
+.dark .vs-player-dock {
+  border-top-color: rgba(244, 242, 238, 0.14);
+  box-shadow: none;
+}
+
+.vs-player-panel {
+  background-color: var(--card);
+  border-top: 1px solid var(--border-hairline);
+  box-shadow: 0 -8px 28px -12px rgba(25, 23, 20, 0.22);
+}
+
+.dark .vs-player-panel {
+  border-top-color: rgba(244, 242, 238, 0.16);
+  box-shadow: none;
+}
+
+input[type="range"].vs-scrub {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 24px;
+  padding: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].vs-scrub:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+input[type="range"].vs-scrub::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--control-border);
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--scrub-pct, 0%),
+    var(--progress-track) var(--scrub-pct, 0%),
+    var(--progress-track) 100%
+  );
+}
+
+input[type="range"].vs-scrub::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  border: 1px solid var(--control-border);
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--scrub-pct, 0%),
+    var(--progress-track) var(--scrub-pct, 0%),
+    var(--progress-track) 100%
+  );
+}
+
+input[type="range"].vs-scrub::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  margin-top: -5px;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: var(--accent);
+  border: 2px solid var(--card);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  transition: transform 110ms ease-out;
+}
+
+input[type="range"].vs-scrub:active:not(:disabled)::-webkit-slider-thumb {
+  transform: scale(1.18);
+}
+
+input[type="range"].vs-scrub::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background-color: var(--accent);
+  border: 2px solid var(--card);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  transition: transform 110ms ease-out;
+}
+
+input[type="range"].vs-scrub:active:not(:disabled)::-moz-range-thumb {
+  transform: scale(1.18);
+}
+
+input[type="range"].vs-scrub.vs-scrub-volume {
+  width: 80px;
+}
+
+input[type="range"].vs-scrub.vs-scrub-dock {
+  margin-top: 0;
+  margin-bottom: -9px;
+}
+
+input[type="range"].vs-scrub.vs-scrub-dock::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: 1px solid var(--control-border);
+  border-bottom: 1px solid var(--control-border);
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--scrub-pct, 0%),
+    var(--waveform-base) var(--scrub-pct, 0%),
+    var(--waveform-base) var(--buf-pct, 0%),
+    var(--progress-track) var(--buf-pct, 0%),
+    var(--progress-track) 100%
+  );
+}
+
+input[type="range"].vs-scrub.vs-scrub-dock::-moz-range-track {
+  height: 6px;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-top: 1px solid var(--control-border);
+  border-bottom: 1px solid var(--control-border);
+  background: linear-gradient(
+    to right,
+    var(--accent) 0%,
+    var(--accent) var(--scrub-pct, 0%),
+    var(--waveform-base) var(--scrub-pct, 0%),
+    var(--waveform-base) var(--buf-pct, 0%),
+    var(--progress-track) var(--buf-pct, 0%),
+    var(--progress-track) 100%
+  );
+}
+
+input[type="range"].vs-scrub.vs-scrub-dock:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  input[type="range"].vs-scrub.vs-scrub-dock:hover::-webkit-slider-runnable-track,
+  input[type="range"].vs-scrub.vs-scrub-dock:hover::-moz-range-track {
+    height: 7px;
+  }
+}
+
+/* Kept after base .vs-scrub rules so equal-specificity transform override wins. */
+@media (prefers-reduced-motion: reduce) {
+  input[type="range"].vs-scrub:active:not(:disabled)::-webkit-slider-thumb,
+  input[type="range"].vs-scrub:active:not(:disabled)::-moz-range-thumb {
+    transform: none;
+  }
+}
+
 @media (prefers-contrast: more) {
   :root {
     --border-hairline: rgba(25, 23, 20, 0.28);
     --border-strong: rgba(25, 23, 20, 0.5);
+    --control-border: #5a544a;
   }
   .dark {
     --border-hairline: rgba(244, 242, 238, 0.28);
     --border-strong: rgba(244, 242, 238, 0.5);
+    --control-border: #9da4b3;
   }
 }

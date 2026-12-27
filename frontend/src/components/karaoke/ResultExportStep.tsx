@@ -1,16 +1,32 @@
 import {
-  AlertCircle,
   ChevronDown,
   Download,
-  Loader2,
+  PanelBottomOpen,
   Pause,
   Play,
+  Repeat1,
+  RotateCcw,
+  RotateCw,
   SlidersHorizontal,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import type { CSSProperties } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import WaveSurfer from "wavesurfer.js";
+import {
+  clampVolume,
+  formatRemaining,
+  nextPlaybackRate,
+  notifyAudioPlay,
+  resolveAbsoluteAudioUrl,
+  subscribeAudioPlay,
+  useAudioPlayer,
+} from "../../audio";
 import type { JobStage, JobStatus, KaraokeJobResult } from "../../types";
 import { formatTime } from "../../types";
+import type { StageMilestone } from "../StudioProgress";
+import { StudioProgressBar } from "../StudioProgress";
 
 interface ResultExportStepProps {
   job: JobStatus | null;
@@ -59,41 +75,73 @@ const STYLE_LABEL_KEYS: Record<string, string> = {
   acoustic: "styleAcoustic",
 };
 
-function stageStepIndex(job: JobStatus): { current: number; total: number } {
-  const karaokeOrder: JobStage[] = ["sync_cleanup", "pitch_correction", "studio_mix", "exporting", "done"];
-  const enhanceOrder: JobStage[] = [
-    "converting",
-    "separating",
-    "sync_cleanup",
-    "analyzing",
-    "pitch_correction",
-    "studio_mix",
-    "exporting",
-    "done",
-  ];
-  const order = job.job_type === "enhance_file" ? enhanceOrder : karaokeOrder;
-  const idx = order.indexOf(job.stage);
-  return { current: idx >= 0 ? idx + 1 : 1, total: order.length };
-}
+const KARAOKE_STAGE_DEFS: { key: JobStage; label: string; labelKey: string }[] = [
+  { key: "sync_cleanup", label: "Clean", labelKey: "stageShortCleanup" },
+  { key: "pitch_correction", label: "Pitch", labelKey: "stageShortPitch" },
+  { key: "studio_mix", label: "Mix", labelKey: "stageShortMix" },
+  { key: "exporting", label: "Export", labelKey: "stageShortExport" },
+  { key: "done", label: "Ready", labelKey: "stageShortDone" },
+];
+
+const ENHANCE_STAGE_DEFS: { key: JobStage; label: string; labelKey: string }[] = [
+  { key: "converting", label: "Convert", labelKey: "stageShortConverting" },
+  { key: "separating", label: "Separate", labelKey: "stageShortSeparating" },
+  { key: "analyzing", label: "Analyze", labelKey: "stageShortAnalyzing" },
+  { key: "sync_cleanup", label: "Clean", labelKey: "stageShortCleanup" },
+  { key: "pitch_correction", label: "Pitch", labelKey: "stageShortPitch" },
+  { key: "studio_mix", label: "Mix", labelKey: "stageShortMix" },
+  { key: "exporting", label: "Export", labelKey: "stageShortExport" },
+  { key: "done", label: "Ready", labelKey: "stageShortDone" },
+];
 
 export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLabel, t }: ResultExportStepProps) {
   const reportId = useId();
+  const playerId = useId();
+  const { currentTrack: dockTrack, isPlaying: isDockPlaying, playTrack } = useAudioPlayer();
   const [variant, setVariant] = useState<"raw" | "enhanced">("enhanced");
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState(1);
+  const [isLooping, setIsLooping] = useState(false);
+  const [showRemaining, setShowRemaining] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [waveReady, setWaveReady] = useState(false);
   const [showTechReport, setShowTechReport] = useState(false);
+  const [stageHighWater, setStageHighWater] = useState<{ jobId: string; idx: number }>({
+    jobId: "",
+    idx: -1,
+  });
+
+  const stageDefs = job?.job_type === "enhance_file" ? ENHANCE_STAGE_DEFS : KARAOKE_STAGE_DEFS;
+  const rawStageIdx = job ? stageDefs.findIndex((s) => s.key === job.stage) : -1;
+  const jobId = job?.id ?? "";
+
+  useEffect(() => {
+    if (!jobId) return;
+    setStageHighWater((prev) => {
+      if (prev.jobId !== jobId) return { jobId, idx: rawStageIdx };
+      if (rawStageIdx > prev.idx) return { jobId, idx: rawStageIdx };
+      return prev;
+    });
+  }, [jobId, rawStageIdx]);
 
   const rawAudioRef = useRef<HTMLAudioElement | null>(null);
   const enhAudioRef = useRef<HTMLAudioElement | null>(null);
   const waveContainerRef = useRef<HTMLDivElement | null>(null);
   const waveSurferRef = useRef<WaveSurfer | null>(null);
   const playGenRef = useRef(0);
+  const intendedPlayingRef = useRef(false);
   const pendingRawSeekRef = useRef<number | null>(null);
+  const pendingEnhSeekRef = useRef<number | null>(null);
 
   const result = job?.status === "done" ? (job.result as unknown as KaraokeJobResult | null) : null;
+  const enhancedAbsUrl = useMemo(
+    () => (result?.enhanced_audio_url ? resolveAbsoluteAudioUrl(result.enhanced_audio_url) : ""),
+    [result?.enhanced_audio_url]
+  );
 
   const syncRawTime = useCallback((sec: number) => {
     const rawEl = rawAudioRef.current;
@@ -106,50 +154,75 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
     }
   }, []);
 
-  const syncPlayState = useCallback((nextVariant: "raw" | "enhanced") => {
-    const rawEl = rawAudioRef.current;
+  const syncEnhTime = useCallback((sec: number) => {
     const enhEl = enhAudioRef.current;
-    if (!rawEl || !enhEl) return;
-    rawEl.muted = nextVariant !== "raw";
-    enhEl.muted = nextVariant !== "enhanced";
+    if (!enhEl) return;
+    if (enhEl.readyState >= 1) {
+      enhEl.currentTime = sec;
+      pendingEnhSeekRef.current = null;
+    } else {
+      pendingEnhSeekRef.current = sec;
+    }
   }, []);
+
+  const stopDual = useCallback(() => {
+    playGenRef.current += 1;
+    intendedPlayingRef.current = false;
+    rawAudioRef.current?.pause();
+    enhAudioRef.current?.pause();
+    setIsPlaying(false);
+  }, []);
+
+  const syncPlayState = useCallback(
+    (nextVariant: "raw" | "enhanced", mutedOverride = isMuted) => {
+      const rawEl = rawAudioRef.current;
+      const enhEl = enhAudioRef.current;
+      if (!rawEl || !enhEl) return;
+      rawEl.muted = mutedOverride || nextVariant !== "raw";
+      enhEl.muted = mutedOverride || nextVariant !== "enhanced";
+      rawEl.volume = volume;
+      enhEl.volume = volume;
+      rawEl.playbackRate = playbackRate;
+      enhEl.playbackRate = playbackRate;
+    },
+    [isMuted, playbackRate, volume]
+  );
 
   useEffect(() => {
     syncPlayState(variant);
   }, [syncPlayState, variant]);
 
   useEffect(() => {
-    playGenRef.current += 1;
+    return subscribeAudioPlay(playerId, stopDual);
+  }, [playerId, stopDual]);
+
+  useEffect(() => {
+    stopDual();
     pendingRawSeekRef.current = null;
-    const enh = enhAudioRef.current;
-    const raw = rawAudioRef.current;
-    setIsPlaying(false);
+    pendingEnhSeekRef.current = null;
+    setVariant("enhanced");
     setCurrentTime(0);
     setDuration(0);
     setAudioError(null);
     return () => {
-      enh?.pause();
-      raw?.pause();
+      stopDual();
     };
-  }, [result?.enhanced_audio_url]);
+  }, [enhancedAbsUrl, stopDual]);
 
   useEffect(() => {
     if (!isActive) {
-      playGenRef.current += 1;
-      rawAudioRef.current?.pause();
-      enhAudioRef.current?.pause();
-      setIsPlaying(false);
+      stopDual();
     } else if (waveSurferRef.current) {
       // Re-trigger layout measure in case a job finished while this tab was hidden via display:none.
       waveSurferRef.current.setOptions({});
     }
-  }, [isActive]);
+  }, [isActive, stopDual]);
 
-  // Attach WaveSurfer directly to enhAudioRef so there is only ONE audio engine (zero double-playback echo).
+  // Attach WaveSurfer directly to enhAudioRef with absolute url so it matches media.currentSrc.
   useEffect(() => {
     const container = waveContainerRef.current;
     const enhEl = enhAudioRef.current;
-    if (!container || !enhEl || !result?.enhanced_audio_url) {
+    if (!container || !enhEl || !enhancedAbsUrl) {
       setWaveReady(false);
       return undefined;
     }
@@ -166,6 +239,7 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
     const ws = WaveSurfer.create({
       container,
       media: enhEl,
+      url: enhancedAbsUrl,
       height: 88,
       ...readPalette(),
       barWidth: 2,
@@ -179,6 +253,7 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
     ws.on("ready", () => setWaveReady(true));
     ws.on("error", () => setWaveReady(false));
     ws.on("interaction", (newTime: number) => {
+      syncEnhTime(newTime);
       syncRawTime(newTime);
       setCurrentTime(newTime);
     });
@@ -193,7 +268,57 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
       ws.destroy();
       waveSurferRef.current = null;
     };
-  }, [result?.enhanced_audio_url, syncRawTime]);
+  }, [enhancedAbsUrl, syncEnhTime, syncRawTime]);
+
+  const startDualPlayback = useCallback(
+    async (targetSec: number) => {
+      const rawEl = rawAudioRef.current;
+      const enhEl = enhAudioRef.current;
+      if (!rawEl || !enhEl) return;
+      const myGen = ++playGenRef.current;
+      intendedPlayingRef.current = true;
+      try {
+        notifyAudioPlay(playerId);
+        if (enhEl.error) enhEl.load();
+        if (rawEl.error) rawEl.load();
+        syncEnhTime(targetSec);
+        setCurrentTime(targetSec);
+        syncRawTime(targetSec);
+        syncPlayState(variant);
+        await Promise.all([rawEl.play(), enhEl.play()]);
+        if (myGen !== playGenRef.current || !intendedPlayingRef.current) {
+          if (!intendedPlayingRef.current) {
+            rawEl.pause();
+            enhEl.pause();
+          }
+          return;
+        }
+        if (pendingEnhSeekRef.current !== null && enhEl.readyState >= 1) {
+          const enhMax =
+            Number.isFinite(enhEl.duration) && enhEl.duration > 0
+              ? Math.max(0, enhEl.duration - 0.05)
+              : pendingEnhSeekRef.current;
+          const clamped = Math.min(pendingEnhSeekRef.current, enhMax);
+          enhEl.currentTime = clamped;
+          pendingEnhSeekRef.current = null;
+          setCurrentTime(clamped);
+        }
+        if (
+          pendingEnhSeekRef.current === null &&
+          (pendingRawSeekRef.current !== null || Math.abs(rawEl.currentTime - enhEl.currentTime) > 0.04)
+        ) {
+          syncRawTime(enhEl.currentTime);
+        }
+        setIsPlaying(true);
+      } catch (err) {
+        if (myGen !== playGenRef.current) return;
+        stopDual();
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        setAudioError(t.playerNoAudioError || (err instanceof Error ? err.message : "Could not play audio preview."));
+      }
+    },
+    [playerId, stopDual, syncEnhTime, syncPlayState, syncRawTime, t.playerNoAudioError, variant]
+  );
 
   const handleTogglePlay = useCallback(async () => {
     const rawEl = rawAudioRef.current;
@@ -201,53 +326,38 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
     if (!rawEl || !enhEl) return;
     setAudioError(null);
 
-    if (isPlaying) {
-      playGenRef.current += 1;
-      rawEl.pause();
-      enhEl.pause();
-      setIsPlaying(false);
+    if (intendedPlayingRef.current || (!enhEl.paused && !enhEl.ended)) {
+      stopDual();
       return;
     }
-    const myGen = ++playGenRef.current;
-    try {
-      const atEnd =
-        enhEl.ended ||
-        (Number.isFinite(enhEl.duration) && enhEl.duration > 0 && enhEl.currentTime >= enhEl.duration - 0.05);
-      const targetSec = atEnd ? 0 : enhEl.currentTime;
-      if (atEnd) {
-        enhEl.currentTime = 0;
-        setCurrentTime(0);
-      }
-      syncRawTime(targetSec);
-      syncPlayState(variant);
-      await Promise.all([rawEl.play(), enhEl.play()]);
-      if (myGen !== playGenRef.current) {
-        rawEl.pause();
-        enhEl.pause();
-        return;
-      }
-      if (pendingRawSeekRef.current !== null || Math.abs(rawEl.currentTime - enhEl.currentTime) > 0.04) {
-        rawEl.currentTime = enhEl.currentTime;
-        pendingRawSeekRef.current = null;
-      }
-      setIsPlaying(true);
-    } catch (err) {
-      if (myGen !== playGenRef.current || (err instanceof DOMException && err.name === "AbortError")) {
-        return;
-      }
-      rawEl.pause();
-      enhEl.pause();
-      setIsPlaying(false);
-      setAudioError(err instanceof Error ? err.message : "Could not play audio preview.");
-    }
-  }, [isPlaying, syncPlayState, syncRawTime, variant]);
+    const pendingTime = pendingEnhSeekRef.current;
+    const atEnd =
+      pendingTime === null &&
+      (enhEl.ended ||
+        (Number.isFinite(enhEl.duration) && enhEl.duration > 0 && enhEl.currentTime >= enhEl.duration - 0.05));
+    const targetSec = atEnd ? 0 : (pendingTime ?? enhEl.currentTime);
+    await startDualPlayback(targetSec);
+  }, [startDualPlayback, stopDual]);
 
-  const handleSeek = (sec: number) => {
-    const enhEl = enhAudioRef.current;
-    if (enhEl) enhEl.currentTime = sec;
-    syncRawTime(sec);
-    setCurrentTime(sec);
-  };
+  const handleSeek = useCallback(
+    (sec: number) => {
+      const enhEl = enhAudioRef.current;
+      const safeDur = enhEl && Number.isFinite(enhEl.duration) && enhEl.duration > 0 ? enhEl.duration : duration;
+      const clamped = safeDur > 0 ? Math.max(0, Math.min(sec, safeDur)) : Math.max(0, sec);
+      syncEnhTime(clamped);
+      syncRawTime(clamped);
+      setCurrentTime(clamped);
+    },
+    [duration, syncEnhTime, syncRawTime]
+  );
+
+  const handleSkipBy = useCallback(
+    (deltaSec: number) => {
+      const cur = pendingEnhSeekRef.current ?? enhAudioRef.current?.currentTime ?? currentTime;
+      handleSeek(cur + deltaSec);
+    },
+    [currentTime, handleSeek]
+  );
 
   const handleSwitchVariant = useCallback(
     (next: "raw" | "enhanced") => {
@@ -257,55 +367,101 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
         rawEl && enhEl
           ? !rawEl.paused && enhEl.paused
             ? rawEl.currentTime
-            : enhEl.currentTime
-          : 0;
+            : (pendingEnhSeekRef.current ?? enhEl.currentTime)
+          : (pendingEnhSeekRef.current ?? currentTime);
       if (rawEl && enhEl) {
-        if (enhEl.readyState >= 1 && Math.abs(enhEl.currentTime - anchorTime) > 0.04) {
-          enhEl.currentTime = anchorTime;
+        if (Math.abs(enhEl.currentTime - anchorTime) > 0.04 || enhEl.readyState < 1) {
+          syncEnhTime(anchorTime);
         }
-        if (Math.abs(rawEl.currentTime - anchorTime) > 0.04) {
+        if (Math.abs(rawEl.currentTime - anchorTime) > 0.04 || rawEl.readyState < 1) {
           syncRawTime(anchorTime);
         }
       }
       setVariant(next);
       syncPlayState(next);
-      if (isPlaying && rawEl && enhEl) {
-        for (const el of [rawEl, enhEl]) {
-          const withinBounds = !Number.isFinite(el.duration) || anchorTime < el.duration - 0.05;
-          if ((el.paused || el.ended) && withinBounds) {
-            void el.play().catch((err: unknown) => {
-              if (!(err instanceof DOMException && err.name === "AbortError")) {
-                setAudioError(err instanceof Error ? err.message : "Could not play audio preview.");
-              }
-            });
+      if (intendedPlayingRef.current && rawEl && enhEl) {
+        const needsStart = [rawEl, enhEl].filter(
+          (el) =>
+            (el.paused || el.ended || el.error) &&
+            (!Number.isFinite(el.duration) || anchorTime < el.duration - 0.05)
+        );
+        if (needsStart.length > 0) {
+          const myGen = ++playGenRef.current;
+          intendedPlayingRef.current = true;
+          for (const el of needsStart) {
+            if (el.error) {
+              el.load();
+              if (el === enhEl) syncEnhTime(anchorTime);
+              else syncRawTime(anchorTime);
+            }
+            void el
+              .play()
+              .then(() => {
+                if (!intendedPlayingRef.current) el.pause();
+              })
+              .catch((err: unknown) => {
+                if (myGen !== playGenRef.current || !intendedPlayingRef.current) return;
+                stopDual();
+                if (!(err instanceof DOMException && err.name === "AbortError")) {
+                  setAudioError(t.playerNoAudioError || (err instanceof Error ? err.message : "Could not play audio preview."));
+                }
+              });
           }
         }
       }
     },
-    [isPlaying, syncPlayState, syncRawTime]
+    [currentTime, stopDual, syncEnhTime, syncPlayState, syncRawTime, t.playerNoAudioError]
   );
 
-  // Keyboard shortcuts strictly when this tab is visible (ignore modifiers, repeats, inputs/contentEditable)
+  const handleToggleMute = useCallback(() => {
+    if (isMuted || volume === 0) {
+      setIsMuted(false);
+      if (volume === 0) setVolume(1);
+    } else {
+      setIsMuted(true);
+    }
+  }, [isMuted, volume]);
+
+  // Keyboard shortcuts strictly when this tab is visible (yield Space while GlobalPlayerDock is playing).
+  const dockPlaying = Boolean(dockTrack && isDockPlaying);
   useEffect(() => {
     if (!result || !isActive) return undefined;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
       const el = e.target as HTMLElement | null;
       const tag = el?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el?.isContentEditable) return;
       if (e.code === "Space") {
-        if (tag === "BUTTON" || tag === "A") return;
+        if (e.repeat || dockPlaying || tag === "BUTTON" || tag === "A" || tag === "SUMMARY") return;
         e.preventDefault();
         void handleTogglePlay();
       } else if (e.key === "a" || e.key === "A") {
+        if (e.repeat) return;
         handleSwitchVariant("raw");
       } else if (e.key === "b" || e.key === "B") {
+        if (e.repeat) return;
         handleSwitchVariant("enhanced");
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        handleSkipBy(-5);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        handleSkipBy(5);
+      } else if (e.key === "m" || e.key === "M") {
+        if (e.repeat) return;
+        e.preventDefault();
+        e.stopPropagation();
+        handleToggleMute();
+      } else if (e.key === "l" || e.key === "L") {
+        if (e.repeat) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setIsLooping((l) => !l);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleSwitchVariant, handleTogglePlay, isActive, result]);
+  }, [dockPlaying, handleSkipBy, handleSwitchVariant, handleToggleMute, handleTogglePlay, isActive, result]);
 
   if (!job) {
     return (
@@ -315,78 +471,55 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
     );
   }
 
-  const pct = Math.round(job.progress * 100);
   const isError = job.status === "error";
   const isDone = job.status === "done";
+  const activeStageIdx =
+    stageHighWater.jobId === job.id
+      ? Math.max(stageHighWater.idx, rawStageIdx)
+      : rawStageIdx;
+  const localizedStages: StageMilestone[] = stageDefs.map((s) => ({
+    key: s.key,
+    label: t[s.labelKey] || s.label,
+  }));
 
   if (isError) {
     return (
-      <section className="vs-card p-6 sm:p-7 space-y-4" role="alert">
-        <div className="flex items-start gap-3">
-          <AlertCircle className="w-5 h-5 mt-0.5 shrink-0" style={{ color: "var(--danger)" }} />
-          <div className="space-y-1">
-            <h2 className="text-base font-semibold">{t.processingFailedTitle || "Processing failed"}</h2>
-            <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
-              {job.error_message || job.message}
-            </p>
-          </div>
-        </div>
-        <div>
+      <StudioProgressBar
+        stageTitle={t.processingFailedTitle || "Processing failed"}
+        subtitle={job.error_message || job.message}
+        progress={job.progress}
+        status="error"
+        stages={localizedStages}
+        activeStageIdx={activeStageIdx}
+        resetKey={job.id}
+        t={t}
+        actionSlot={
           <button
             type="button"
             onClick={onAdjustSettings}
-            className="vs-btn-secondary px-4 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
+            className="vs-btn-secondary px-4 py-2 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer shrink-0"
           >
             <SlidersHorizontal className="w-3.5 h-3.5" />
             {t.adjustSettingsBtn}
           </button>
-        </div>
-      </section>
+        }
+      />
     );
   }
 
   if (!isDone || !result) {
-    const stepInfo = stageStepIndex(job);
     const stageText = t[STAGE_LABEL_KEYS[job.stage]] || STAGE_LABELS[job.stage] || job.message;
     return (
-      <section className="vs-card p-6 sm:p-8 space-y-5" role="status" aria-live="polite">
-        <div className="flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <Loader2 className="w-5 h-5 shrink-0 animate-spin" style={{ color: "var(--accent)" }} />
-            <div className="min-w-0">
-              <p className="text-xs font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                {t.processingStepPrefix} {stepInfo.current} / {stepInfo.total}
-              </p>
-              <h2 className="text-base font-semibold truncate">{stageText}</h2>
-            </div>
-          </div>
-          <span className="text-sm font-mono font-semibold tabular-nums shrink-0" style={{ color: "var(--ink-secondary)" }}>
-            {pct}%
-          </span>
-        </div>
-
-        <div
-          role="progressbar"
-          aria-label={stageText}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={pct}
-          className="relative h-2 w-full rounded-full overflow-hidden"
-          style={{ backgroundColor: "var(--surface-soft)" }}
-        >
-          <div
-            className="vs-processing-sheen relative h-full rounded-full overflow-hidden transition-all duration-300"
-            style={{
-              width: `${Math.max(5, pct)}%`,
-              backgroundColor: "var(--accent)",
-            }}
-          />
-        </div>
-
-        <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
-          {job.message}
-        </p>
-      </section>
+      <StudioProgressBar
+        stageTitle={stageText}
+        subtitle={t.progressCompleteLabel === "Complete" ? job.message : undefined}
+        progress={job.progress}
+        status="running"
+        stages={localizedStages}
+        activeStageIdx={activeStageIdx}
+        resetKey={job.id}
+        t={t}
+      />
     );
   }
 
@@ -396,19 +529,60 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
     ? `${result.metrics.resolved_mode === "vocal_only" ? t.resolvedModeVocal : t.resolvedModeMixed} · ${styleLabel}`
     : styleLabel;
   const totalSec = duration || result.metrics.duration_sec;
+  const scrubPct = totalSec > 0 ? Math.max(0, Math.min(100, (currentTime / totalSec) * 100)) : 0;
+  const volPct = (isMuted ? 0 : volume) * 100;
+  const scrubStyle = { "--scrub-pct": `${scrubPct}%` } as CSSProperties;
+  const volStyle = { "--scrub-pct": `${volPct}%` } as CSSProperties;
+  const timeText =
+    showRemaining && totalSec > 0
+      ? `${formatTime(currentTime)} / ${formatRemaining(currentTime, totalSec)}`
+      : `${formatTime(currentTime)} / ${formatTime(totalSec)}`;
 
   return (
     <section className="vs-card p-6 sm:p-7 space-y-6">
       {/* Hidden dual synchronized audio elements for instant gapless A/B switching */}
       <audio
         ref={enhAudioRef}
-        src={result.enhanced_audio_url}
+        src={enhancedAbsUrl}
         preload="auto"
-        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
-        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
+        onLoadedMetadata={(e) => {
+          const metaDur = Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0
+            ? e.currentTarget.duration
+            : 0;
+          setDuration(metaDur);
+          syncPlayState(variant);
+          if (pendingEnhSeekRef.current !== null) {
+            const clamped = metaDur > 0 ? Math.min(pendingEnhSeekRef.current, Math.max(0, metaDur - 0.05)) : pendingEnhSeekRef.current;
+            e.currentTarget.currentTime = clamped;
+            pendingEnhSeekRef.current = null;
+            setCurrentTime(clamped);
+          }
+        }}
+        onPlay={(e) => {
+          if (e.currentTarget.paused) return;
+          intendedPlayingRef.current = true;
+          setIsPlaying(true);
+          notifyAudioPlay(playerId);
+        }}
+        onPause={(e) => {
+          if (!e.currentTarget.paused) return;
+          stopDual();
+        }}
+        onError={() => {
+          stopDual();
+          setAudioError(t.playerNoAudioError || "Could not play audio preview.");
+        }}
+        onTimeUpdate={(e) => {
+          if (pendingEnhSeekRef.current !== null) return;
+          setCurrentTime(e.currentTarget.currentTime || 0);
+        }}
         onEnded={() => {
-          setIsPlaying(false);
-          rawAudioRef.current?.pause();
+          const rawEl = rawAudioRef.current;
+          if (isLooping && rawEl && enhAudioRef.current) {
+            void startDualPlayback(0);
+            return;
+          }
+          stopDual();
         }}
       />
       <audio
@@ -416,9 +590,20 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
         src={result.raw_audio_url}
         preload="auto"
         muted
+        onError={() => {
+          stopDual();
+          setAudioError(t.playerNoAudioError || "Could not play audio preview.");
+        }}
         onLoadedMetadata={(e) => {
+          e.currentTarget.muted = isMuted || variant !== "raw";
+          e.currentTarget.volume = volume;
+          e.currentTarget.playbackRate = playbackRate;
           if (pendingRawSeekRef.current !== null) {
-            e.currentTarget.currentTime = pendingRawSeekRef.current;
+            const rawDur = Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0
+              ? e.currentTarget.duration
+              : 0;
+            const clamped = rawDur > 0 ? Math.min(pendingRawSeekRef.current, Math.max(0, rawDur - 0.05)) : pendingRawSeekRef.current;
+            e.currentTarget.currentTime = clamped;
             pendingRawSeekRef.current = null;
           }
         }}
@@ -433,79 +618,225 @@ export function ResultExportStep({ job, isActive = true, onAdjustSettings, rawLa
           </p>
         </div>
 
-        <div
-          className="inline-flex rounded-full p-1 shrink-0"
-          style={{ backgroundColor: "var(--surface-soft)", border: "1px solid var(--border-hairline)" }}
-          role="tablist"
-          aria-label="A/B audio comparison"
-        >
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            className="inline-flex rounded-full p-1 shrink-0"
+            style={{ backgroundColor: "var(--surface-soft)", border: "1px solid var(--border-hairline)" }}
+            role="tablist"
+            aria-label={t.playerAbComparison}
+          >
+            {(["raw", "enhanced"] as const).map((tabKey, idx) => {
+              const selected = variant === tabKey;
+              return (
+                <button
+                  key={tabKey}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  tabIndex={selected ? 0 : -1}
+                  onClick={() => handleSwitchVariant(tabKey)}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "ArrowDown") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const nextKey = tabKey === "raw" ? "enhanced" : "raw";
+                      handleSwitchVariant(nextKey);
+                      const tabs = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+                      tabs?.[idx === 0 ? 1 : 0]?.focus();
+                    }
+                  }}
+                  className="vs-press px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer"
+                  style={{
+                    backgroundColor:
+                      tabKey === "enhanced"
+                        ? selected
+                          ? "var(--accent)"
+                          : "transparent"
+                        : selected
+                          ? "var(--card)"
+                          : "transparent",
+                    color:
+                      tabKey === "enhanced"
+                        ? selected
+                          ? "var(--accent-ink)"
+                          : "var(--ink-muted)"
+                        : selected
+                          ? "var(--ink-primary)"
+                          : "var(--ink-muted)",
+                    boxShadow: tabKey === "raw" && selected ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
+                  }}
+                >
+                  {tabKey === "raw" ? rawLabel ?? t.rawVoiceLabel : t.enhancedLabel}
+                </button>
+              );
+            })}
+          </div>
+
           <button
             type="button"
-            role="tab"
-            aria-selected={variant === "raw"}
-            onClick={() => handleSwitchVariant("raw")}
-            className="vs-press px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer"
-            style={{
-              backgroundColor: variant === "raw" ? "var(--card)" : "transparent",
-              color: variant === "raw" ? "var(--ink-primary)" : "var(--ink-muted)",
-              boxShadow: variant === "raw" ? "0 1px 2px rgba(0, 0, 0, 0.08)" : "none",
+            aria-label={t.miniPlayerBtn}
+            onClick={() => {
+              const cur = pendingEnhSeekRef.current ?? enhAudioRef.current?.currentTime ?? currentTime;
+              stopDual();
+              playTrack(
+                {
+                  id: job.id,
+                  title: result.title,
+                  subtitle: modeCaption,
+                  url: variant === "raw" ? result.raw_audio_url : result.enhanced_audio_url,
+                  downloadUrl: variant === "enhanced" ? result.download_url : undefined,
+                  durationSec: totalSec,
+                  activeVariantId: variant,
+                  variants: [
+                    {
+                      id: "enhanced",
+                      label: t.enhancedLabel,
+                      url: result.enhanced_audio_url,
+                      downloadUrl: result.download_url,
+                    },
+                    {
+                      id: "raw",
+                      label: rawLabel ?? t.rawVoiceLabel,
+                      url: result.raw_audio_url,
+                    },
+                  ],
+                },
+                cur
+              );
             }}
+            className="vs-btn-secondary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer"
           >
-            {rawLabel ?? t.rawVoiceLabel}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={variant === "enhanced"}
-            onClick={() => handleSwitchVariant("enhanced")}
-            className="vs-press px-3.5 py-1.5 rounded-full text-xs font-semibold cursor-pointer"
-            style={{
-              backgroundColor: variant === "enhanced" ? "var(--accent)" : "transparent",
-              color: variant === "enhanced" ? "var(--accent-ink)" : "var(--ink-muted)",
-            }}
-          >
-            {t.enhancedLabel}
+            <PanelBottomOpen className="w-3.5 h-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">{t.miniPlayerBtn}</span>
           </button>
         </div>
       </div>
 
-      {/* Unified interactive waveform + play/pause transport */}
+      {/* Unified interactive waveform + pro transport controls */}
       <div className="vs-well p-4 space-y-3">
-        <div className="flex items-center gap-3.5">
-          <button
-            type="button"
-            onClick={() => void handleTogglePlay()}
-            aria-label={isPlaying ? "Pause playback" : "Play playback"}
-            className="vs-btn-primary w-11 h-11 flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-          </button>
+        <div className="relative min-h-[88px] flex items-center">
+          <div ref={waveContainerRef} className="w-full cursor-pointer min-h-[88px]" />
+          {!waveReady && (
+            <div className="absolute inset-0 flex items-center px-1">
+              <input
+                type="range"
+                min={0}
+                max={Math.max(0.1, totalSec)}
+                step={0.1}
+                value={Math.min(currentTime, Math.max(0.1, totalSec))}
+                disabled={totalSec <= 0}
+                onChange={(e) => handleSeek(Number(e.target.value))}
+                aria-label={t.playerSeekLabel}
+                className="vs-scrub"
+                style={scrubStyle}
+              />
+            </div>
+          )}
+        </div>
 
-          <div className="relative flex-1 min-w-0 min-h-[88px] flex items-center">
-            <div ref={waveContainerRef} className="w-full cursor-pointer min-h-[88px]" />
-            {!waveReady && (
-              <div className="absolute inset-0 flex items-center">
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0.1, totalSec)}
-                  step={0.1}
-                  value={currentTime}
-                  onChange={(e) => handleSeek(Number(e.target.value))}
-                  aria-label="Seek audio"
-                  className="vs-range"
-                />
-              </div>
-            )}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => handleSkipBy(-5)}
+              aria-label={t.playerBack5}
+              className="vs-btn-secondary w-8 h-8 flex items-center justify-center cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleTogglePlay()}
+              aria-label={isPlaying ? t.playerPauseTrack : t.playerPlayTrack}
+              className="vs-btn-primary w-10 h-10 flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSkipBy(5)}
+              aria-label={t.playerForward5}
+              className="vs-btn-secondary w-8 h-8 flex items-center justify-center cursor-pointer"
+            >
+              <RotateCw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowRemaining((v) => !v)}
+              title={t.playerElapsedToggle}
+              className="ml-1 text-xs font-mono tabular-nums cursor-pointer hover:opacity-80"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              {timeText}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setIsLooping((l) => !l)}
+              aria-pressed={isLooping}
+              aria-label={isLooping ? t.playerLoopOne : t.playerLoopOff}
+              className="vs-btn-secondary w-8 h-8 flex items-center justify-center cursor-pointer"
+              style={
+                isLooping
+                  ? {
+                      backgroundColor: "var(--accent-soft)",
+                      borderColor: "var(--accent)",
+                      color: "var(--accent)",
+                    }
+                  : undefined
+              }
+            >
+              <Repeat1 className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPlaybackRate((r) => nextPlaybackRate(r))}
+              aria-label={`${t.playerSpeedLabel} ${playbackRate}x`}
+              className="px-2.5 h-8 rounded-full text-xs font-mono font-semibold tabular-nums cursor-pointer"
+              style={{
+                backgroundColor: playbackRate !== 1 ? "var(--accent-soft)" : "var(--card)",
+                color: playbackRate !== 1 ? "var(--accent)" : "var(--ink-secondary)",
+                border: `1px solid ${playbackRate !== 1 ? "var(--accent)" : "var(--border-hairline)"}`,
+              }}
+            >
+              {playbackRate}×
+            </button>
+
+            <div className="hidden md:flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                aria-label={isMuted || volume === 0 ? t.playerUnmuteLabel : t.playerMuteLabel}
+                className="p-1.5 rounded-full cursor-pointer hover:opacity-80"
+                style={{ color: isMuted || volume === 0 ? "var(--danger)" : "var(--ink-secondary)" }}
+              >
+                {isMuted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                value={isMuted ? 0 : volume}
+                onChange={(e) => {
+                  const v = clampVolume(Number(e.target.value));
+                  setVolume(v);
+                  if (v > 0) setIsMuted(false);
+                }}
+                aria-label={t.playerVolumeLabel}
+                className="vs-scrub vs-scrub-volume shrink-0"
+                style={volStyle}
+              />
+            </div>
           </div>
         </div>
 
-        <div className="flex items-center justify-between gap-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-          <span className="hidden sm:inline">{t.abShortcutHint}</span>
-          <span className="font-mono tabular-nums ml-auto">
-            {formatTime(currentTime)} / {formatTime(totalSec)}
-          </span>
-        </div>
+        <p className="hidden sm:block text-[11px]" style={{ color: "var(--ink-muted)" }}>
+          {t.abShortcutHint}
+        </p>
       </div>
 
       {audioError && (

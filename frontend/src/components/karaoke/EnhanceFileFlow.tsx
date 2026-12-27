@@ -2,6 +2,7 @@ import { Loader2, Music2, Sparkles, UploadCloud } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { EnhanceInputType, JobStatus, KaraokeJobResult, ScaleMode, VocalStyle } from "../../types";
+import { StudioAudioPlayer } from "../StudioAudioPlayer";
 import { ResultExportStep } from "./ResultExportStep";
 import { FineTuneDisclosure, VOCAL_STYLE_PRESETS, VocalStylePicker } from "./StudioControls";
 
@@ -283,7 +284,17 @@ export function EnhanceFileFlow({ isActive = true, t }: EnhanceFileFlowProps) {
           </button>
         </div>
 
-        {previewUrl && <audio ref={previewAudioRef} controls src={previewUrl} className="w-full" />}
+        {previewUrl && (
+          <StudioAudioPlayer
+            variant="compact"
+            mediaRef={previewAudioRef}
+            src={previewUrl}
+            title={file?.name}
+            showSpeed
+            ariaLabel={file?.name ? `${t.playerPreviewRecording}: ${file.name}` : t.playerPreviewRecording}
+            t={t}
+          />
+        )}
       </div>
 
       {/* Recording type segmented control */}

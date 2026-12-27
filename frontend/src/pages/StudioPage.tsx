@@ -1,7 +1,9 @@
-import { ArrowLeft, Download, Headphones, Music2, Sparkles, Users } from "lucide-react";
+import { ArrowLeft, Music2, Sparkles, Users } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { api, subscribeToJob } from "../api/client";
+import type { PlayerTrackVariant } from "../audio";
+import { useAudioPlayer } from "../audio";
 import { DuetTimeline } from "../components/DuetTimeline";
 import { EnhanceVoicePanel } from "../components/EnhanceVoicePanel";
 import { VOCAL_STYLE_PRESETS } from "../components/karaoke/StudioControls";
@@ -9,6 +11,8 @@ import { MixPanel } from "../components/MixPanel";
 import { RenderHistory } from "../components/RenderHistory";
 import { RenderProgress } from "../components/RenderProgress";
 import { SoloPanel } from "../components/SoloPanel";
+import { StudioAudioPlayer } from "../components/StudioAudioPlayer";
+import { StudioProgressBar } from "../components/StudioProgress";
 import type {
   EnhanceInputType,
   ExportFormat,
@@ -41,6 +45,7 @@ export function StudioPage({ t }: StudioPageProps) {
   const { projectId } = useParams<{ projectId: string }>();
   const location = useLocation();
   const navState = (location.state as StudioNavState | null) ?? null;
+  const { playTrack, pruneTracks } = useAudioPlayer();
 
   const unsubJobRef = useRef<(() => void) | null>(null);
   const projectGenRef = useRef(0);
@@ -52,6 +57,9 @@ export function StudioPage({ t }: StudioPageProps) {
   const [mockAi, setMockAi] = useState(false);
   const [mode, setMode] = useState<RenderMode>(navState?.initialMode ?? "enhance");
   const [playbackSource, setPlaybackSource] = useState<"original" | "mix">(
+    navState?.initialSource ?? "original"
+  );
+  const [studioSource, setStudioSource] = useState<"original" | "mix" | "vocals" | "instrumental">(
     navState?.initialSource ?? "original"
   );
   const [activeRenderId, setActiveRenderId] = useState<string | null>(
@@ -137,6 +145,7 @@ export function StudioPage({ t }: StudioPageProps) {
     setError(null);
     setMode(state?.initialMode ?? "enhance");
     setPlaybackSource(state?.initialSource ?? "original");
+    setStudioSource(state?.initialSource ?? "original");
     setActiveRenderId(state?.initialRenderId ?? null);
 
     void loadAll().catch((e) => {
@@ -171,6 +180,7 @@ export function StudioPage({ t }: StudioPageProps) {
               if (newRender) {
                 setActiveRenderId(newRender.id);
                 setPlaybackSource("mix");
+                setStudioSource("mix");
               }
             })
             .catch((e) => {
@@ -343,17 +353,39 @@ export function StudioPage({ t }: StudioPageProps) {
       );
       if (activeRenderId === renderId) {
         setActiveRenderId(remaining[0]?.id ?? null);
-        if (remaining.length === 0) setPlaybackSource("original");
       }
+      if (remaining.length === 0) {
+        setPlaybackSource("original");
+        setStudioSource((cur) => (cur === "mix" ? "original" : cur));
+      }
+      pruneTracks(
+        (tr) =>
+          tr.projectId === projectId &&
+          (tr.url.includes(renderId) || Boolean(tr.variants?.some((v) => v.url.includes(renderId))))
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not delete render");
     }
   };
 
   if (!project) {
-    return (
-      <div className="vs-card p-8 text-center text-sm" style={{ color: "var(--ink-muted)" }}>
-        {error || "Loading studio..."}
+    return error ? (
+      <div
+        role="alert"
+        className="vs-card p-6 text-center text-sm"
+        style={{ borderColor: "var(--danger)", color: "var(--danger)" }}
+      >
+        {error}
+      </div>
+    ) : (
+      <div className="max-w-md mx-auto py-8">
+        <StudioProgressBar
+          compact
+          indeterminate
+          stageTitle={t.loadingStudio}
+          resetKey={`studio-load-${projectId ?? ""}`}
+          t={t}
+        />
       </div>
     );
   }
@@ -468,36 +500,44 @@ export function StudioPage({ t }: StudioPageProps) {
             </button>
           </div>
 
-          {/* Original | Latest Mix Toggle */}
-          <div
-            className="inline-flex p-1 rounded-full"
-            style={{ backgroundColor: "var(--surface-soft)" }}
-          >
-            <button
-              type="button"
-              onClick={() => setPlaybackSource("original")}
-              className="px-3 py-1.5 text-xs font-medium rounded-full transition-colors cursor-pointer"
-              style={{
-                backgroundColor: playbackSource === "original" ? "var(--card)" : "transparent",
-                color:
-                  playbackSource === "original" ? "var(--ink-primary)" : "var(--ink-muted)",
-              }}
+          {/* Original | Latest Mix Toggle (Duet Mode only; Enhance & Solo use StudioAudioPlayer switcher) */}
+          {mode === "duet" && (
+            <div
+              className="inline-flex p-1 rounded-full"
+              style={{ backgroundColor: "var(--surface-soft)" }}
             >
-              {t.original}
-            </button>
-            <button
-              type="button"
-              disabled={!activeRender}
-              onClick={() => setPlaybackSource("mix")}
-              className="px-3 py-1.5 text-xs font-medium rounded-full transition-colors disabled:opacity-40 cursor-pointer"
-              style={{
-                backgroundColor: playbackSource === "mix" ? "var(--card)" : "transparent",
-                color: playbackSource === "mix" ? "var(--ink-primary)" : "var(--ink-muted)",
-              }}
-            >
-              {t.latestMix}
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPlaybackSource("original");
+                  setStudioSource("original");
+                }}
+                className="px-3 py-1.5 text-xs font-medium rounded-full transition-colors cursor-pointer"
+                style={{
+                  backgroundColor: playbackSource === "original" ? "var(--card)" : "transparent",
+                  color:
+                    playbackSource === "original" ? "var(--ink-primary)" : "var(--ink-muted)",
+                }}
+              >
+                {t.original}
+              </button>
+              <button
+                type="button"
+                disabled={!activeRender}
+                onClick={() => {
+                  setPlaybackSource("mix");
+                  setStudioSource("mix");
+                }}
+                className="px-3 py-1.5 text-xs font-medium rounded-full transition-colors disabled:opacity-40 cursor-pointer"
+                style={{
+                  backgroundColor: playbackSource === "mix" ? "var(--card)" : "transparent",
+                  color: playbackSource === "mix" ? "var(--ink-primary)" : "var(--ink-muted)",
+                }}
+              >
+                {t.latestMix}
+              </button>
+            </div>
+          )}
         </div>
       </header>
 
@@ -511,32 +551,78 @@ export function StudioPage({ t }: StudioPageProps) {
         </div>
       )}
 
-      <RenderProgress job={activeJob} onDismiss={() => setActiveJob(null)} />
+      <RenderProgress job={activeJob} t={t} onDismiss={() => setActiveJob(null)} />
 
-      {/* Compact Audition Player (shown in Enhance & Solo Modes; Duet Mode uses WaveSurfer player) */}
-      {(mode === "enhance" || mode === "solo") && (
-        <div className="vs-card p-4 flex flex-wrap items-center gap-3 sm:gap-4">
-          <div className="flex items-center gap-2 text-xs font-medium shrink-0">
-            <Headphones className="w-4 h-4" style={{ color: "var(--accent)" }} />
-            <span>
-              {playbackSource === "mix" && activeRender
-                ? activeRender.label
-                : t.originalTrack}
-            </span>
-          </div>
-          <audio key={activeAudioUrl} controls src={activeAudioUrl} className="flex-1 h-9 min-w-[220px]" />
-          {playbackSource === "mix" && activeRender && (
-            <a
-              href={activeRender.download_url}
-              download
-              className="vs-btn-secondary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              {t.downloadRenderBtn}
-            </a>
-          )}
-        </div>
-      )}
+      {/* Full Studio Waveform Player (shown in Enhance & Solo Modes; Duet Mode uses WaveSurfer timeline) */}
+      {(mode === "enhance" || mode === "solo") && (() => {
+        const variants: PlayerTrackVariant[] = [];
+        if (activeRender) {
+          variants.push({
+            id: "mix",
+            label: t.sourceMix || "Mix",
+            url: activeRender.audio_url,
+            downloadUrl: activeRender.download_url,
+          });
+        }
+        variants.push({
+          id: "original",
+          label: t.sourceOriginal || "Original",
+          url: project.original_audio_url,
+        });
+        if (project.vocals_audio_url) {
+          variants.push({
+            id: "vocals",
+            label: t.sourceVocals || "Vocals",
+            url: project.vocals_audio_url,
+          });
+        }
+        if (project.instrumental_audio_url) {
+          variants.push({
+            id: "instrumental",
+            label: t.sourceInstrumental || "Instrumental",
+            url: project.instrumental_audio_url,
+          });
+        }
+        const resolvedVar =
+          variants.find((v) => v.id === studioSource) ??
+          variants.find((v) => v.id === (playbackSource === "mix" && activeRender ? "mix" : "original")) ??
+          variants[0];
+        return (
+          <StudioAudioPlayer
+            variant="full"
+            title={resolvedVar.id === "mix" && activeRender ? activeRender.label : project.name}
+            subtitle={
+              resolvedVar.id === "mix" && activeRender
+                ? project.name
+                : resolvedVar.label
+            }
+            variants={variants}
+            activeVariantId={resolvedVar.id}
+            onVariantChange={(id) => {
+              const nextSrc = id as "original" | "mix" | "vocals" | "instrumental";
+              setStudioSource(nextSrc);
+              if (nextSrc === "mix" || nextSrc === "original") setPlaybackSource(nextSrc);
+            }}
+            onOpenMiniPlayer={(curTime) => {
+              playTrack(
+                {
+                  id: project.id,
+                  projectId: project.id,
+                  title: project.name,
+                  subtitle: resolvedVar.id === "mix" && activeRender ? activeRender.label : resolvedVar.label,
+                  url: resolvedVar.url,
+                  downloadUrl: resolvedVar.downloadUrl,
+                  durationSec: project.duration_sec,
+                  variants,
+                  activeVariantId: resolvedVar.id,
+                },
+                curTime
+              );
+            }}
+            t={t}
+          />
+        );
+      })()}
 
       {/* Main Studio Workspace */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -661,6 +747,7 @@ export function StudioPage({ t }: StudioPageProps) {
             onSelectRender={(r) => {
               setActiveRenderId(r.id);
               setPlaybackSource("mix");
+              setStudioSource("mix");
             }}
             onDeleteRender={(id) => void handleDeleteRender(id)}
             t={t}

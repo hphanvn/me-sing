@@ -1,8 +1,9 @@
-import { ArrowRight, ChevronDown, Link2, Loader2, UploadCloud } from "lucide-react";
+import { ArrowRight, ChevronDown, Link2, UploadCloud } from "lucide-react";
 import { useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { KaraokeTrackInfo, ScaleMode } from "../../types";
 import { KEY_OPTIONS, formatTime } from "../../types";
+import { StudioProgressBar } from "../StudioProgress";
 
 interface TrackStepProps {
   track: KaraokeTrackInfo | null;
@@ -113,7 +114,6 @@ export function TrackStep({
             disabled={busy || !youtubeUrl.trim()}
             className="vs-btn-primary px-5 py-2.5 text-sm inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer"
           >
-            {busy && <Loader2 className="w-4 h-4 animate-spin" />}
             {busy ? t.preparingTrack : t.prepareTrack}
           </button>
         </form>
@@ -140,6 +140,19 @@ export function TrackStep({
             {t.chooseFile}
           </button>
         </div>
+
+        {busy && (
+          <div className="max-w-xl mx-auto text-left">
+            <StudioProgressBar
+              compact
+              indeterminate
+              stageTitle={t.preparingTrack}
+              subtitle={t.preparingTrackHint}
+              resetKey="track-prepare"
+              t={t}
+            />
+          </div>
+        )}
 
         {error && (
           <p

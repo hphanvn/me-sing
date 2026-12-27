@@ -1,8 +1,10 @@
 import { AlertTriangle, ArrowRight, Headphones, Mic, RotateCcw, Square, UploadCloud } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { notifyAudioPlay } from "../../audio";
 import type { UseWavRecorderState } from "../../hooks/useWavRecorder";
 import type { KaraokeTrackInfo } from "../../types";
 import { formatTimePrecise } from "../../types";
+import { StudioAudioPlayer } from "../StudioAudioPlayer";
 
 interface RecordStepProps {
   track: KaraokeTrackInfo;
@@ -130,6 +132,7 @@ export function RecordStep({ track, recorder, isActive = true, onNext, t }: Reco
       return;
     }
 
+    notifyAudioPlay("karaoke-record-step");
     const ok = await recorder.start();
     if (!ok) return;
     if (track.youtube_id && !ytFailed && ytReadyRef.current && ytPlayerRef.current) {
@@ -198,7 +201,14 @@ export function RecordStep({ track, recorder, isActive = true, onNext, t }: Reco
                 YouTube video player unavailable — playing cached backing audio instead.
               </p>
             )}
-            <audio ref={audioRef} controls src={track.beat_preview_url} className="w-full" />
+            <StudioAudioPlayer
+              variant="compact"
+              mediaRef={audioRef}
+              src={track.beat_preview_url}
+              title={track.title}
+              ariaLabel={`${track.title} — ${t.playerBackingTrack}`}
+              t={t}
+            />
           </div>
         )}
 
@@ -329,7 +339,15 @@ export function RecordStep({ track, recorder, isActive = true, onNext, t }: Reco
             <span className="block text-xs font-mono tabular-nums" style={{ color: "var(--ink-muted)" }}>
               Captured Take · {formatTimePrecise(recorder.recording.durationSec)} · 48 kHz WAV
             </span>
-            <audio ref={takeAudioRef} controls src={recorder.recording.objectUrl} className="w-full" />
+            <StudioAudioPlayer
+              variant="compact"
+              mediaRef={takeAudioRef}
+              src={recorder.recording.objectUrl}
+              title={t.capturedTakeLabel}
+              showSpeed
+              ariaLabel={t.capturedTakePreviewLabel}
+              t={t}
+            />
           </div>
         )}
 
