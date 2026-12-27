@@ -142,3 +142,14 @@ Default permissive stack runs out of the box (`swift-f0` ONNX F0 tracker with `l
 - **External CLI tools (`ffmpeg`, `rubberband-cli`)** are not bundled or linked; they are invoked only as separate OS subprocesses when installed on the host.
 - **Optional `pedalboard` FX plugin** is licensed under **GPLv3** and is **not** installed by default. VocalStudio includes a native Apache-2.0 NumPy/SciPy studio FX chain so you can keep the stack 100% permissive; if you opt in to installing `pedalboard`, note that any combined redistribution including `pedalboard` must comply with GPLv3 (which is compatible with Apache-2.0).
 - **Responsible Personal Use:** VocalStudio is intended for personal, offline use with audio tracks and voice models you own or have explicit permission to use. Users are responsible for complying with applicable copyright laws and third-party terms of service (including YouTube's Terms of Service) when importing audio.
+
+## Production Deployment (Cloudflare Containers)
+
+VocalStudio is deployed to **https://sing.brevist.app** using a multi-stage container (`Dockerfile` with React build + Python 3.12 + `ffmpeg` + `rubberband-cli` + `swift-f0`) behind a thin Durable Object Worker proxy (`cloudflare/worker.js` and `wrangler.jsonc`):
+
+- **Runtime:** `standard-1` (`0.5 vCPU`, `4 GiB RAM`, `8 GB` ephemeral disk), `max_instances: 2`, `10m` idle sleep, outbound internet enabled for `yt-dlp`.
+- **State caveat:** Container disk (`/app/data`) is ephemeral and resets when the container sleeps or redeploys; download processed MP3s immediately after processing.
+- **Redeploy:**
+  ```bash
+  npx wrangler deploy
+  ```

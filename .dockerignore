@@ -1,0 +1,15 @@
+.git
+.gitignore
+.venv
+data
+frontend/node_modules
+frontend/dist
+tests
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+.env
+.env.*
+cloudflare
+wrangler.jsonc
