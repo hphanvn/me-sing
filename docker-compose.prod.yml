@@ -18,7 +18,7 @@ services:
       YTDLP_COOKIES_FILE: "${YTDLP_COOKIES_FILE:-}"
     volumes:
       - me_sing_data:/app/data
-      - "${YTDLP_COOKIES_HOST_DIR:-/home/henry/.config/me-sing/cookies}:/app/cookies:ro"
+      - "${YTDLP_COOKIES_HOST_DIR:-~/.config/me-sing/cookies}:/app/cookies:ro"
     healthcheck:
       test:
         - "CMD"
