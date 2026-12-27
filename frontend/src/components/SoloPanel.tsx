@@ -19,6 +19,8 @@ interface SoloPanelProps {
   onProtectChange: (val: number) => void;
   onRmsMixRateChange: (val: number) => void;
   onRenderSolo: () => void;
+  onSwitchToEnhance?: () => void;
+  mockAi?: boolean;
   t: Record<string, string>;
 }
 
@@ -37,10 +39,14 @@ export function SoloPanel({
   onProtectChange,
   onRmsMixRateChange,
   onRenderSolo,
+  onSwitchToEnhance,
+  mockAi = false,
   t,
 }: SoloPanelProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const hasConvertibleVoice = voices.some((v) => v.has_pth || mockAi);
   const selectedVoice = voices.find((v) => v.id === selectedVoiceId) ?? null;
+  const selectedConvertible = Boolean(selectedVoice && (selectedVoice.has_pth || mockAi));
   const suggestedPitch = selectedVoice
     ? suggestPitchShift(songMedianF0, selectedVoice.baseline_f0_hz)
     : 0;
@@ -63,42 +69,75 @@ export function SoloPanel({
         {voices.length === 0 ? (
           <div className="vs-well p-4 text-sm space-y-3">
             <p style={{ color: "var(--ink-secondary)" }}>{t.noVoices}</p>
-            <Link to="/voices" className="inline-flex vs-btn-primary px-4 py-2 text-xs">
-              {t.addVoice}
-            </Link>
+            <div className="flex flex-wrap items-center gap-2">
+              <Link to="/voices" className="inline-flex vs-btn-primary px-4 py-2 text-xs">
+                {t.addVoice}
+              </Link>
+              {onSwitchToEnhance && (
+                <button
+                  type="button"
+                  onClick={onSwitchToEnhance}
+                  className="inline-flex items-center gap-1.5 vs-btn-secondary px-4 py-2 text-xs font-medium cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                  {t.orQuickEnhanceBtn}
+                </button>
+              )}
+            </div>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {voices.map((v) => {
-              const selected = v.id === selectedVoiceId;
-              return (
-                <button
-                  key={v.id}
-                  type="button"
-                  onClick={() => onSelectVoice(v)}
-                  className="text-left p-4 rounded-xl transition-all active:scale-[0.98]"
-                  style={{
-                    backgroundColor: selected
-                      ? "color-mix(in srgb, var(--accent) 12%, var(--surface-soft))"
-                      : "var(--surface-soft)",
-                    border: `1.5px solid ${selected ? "var(--accent)" : "var(--border-hairline)"}`,
-                  }}
-                >
-                  <div className="flex items-center gap-3">
-                    <span
-                      className="w-3.5 h-3.5 rounded-full shrink-0"
-                      style={{ backgroundColor: v.color }}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="font-semibold text-sm truncate">{v.name}</div>
-                      <div className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
-                        {v.vocal_type.replace("_", " ")} · {Math.round(v.baseline_f0_hz)} Hz
+          <div className="space-y-3">
+            {!hasConvertibleVoice && (
+              <div className="vs-well p-3.5 text-xs space-y-2.5">
+                <p style={{ color: "var(--ink-secondary)" }}>{t.voiceNeedsPthHint}</p>
+                {onSwitchToEnhance && (
+                  <button
+                    type="button"
+                    onClick={onSwitchToEnhance}
+                    className="inline-flex items-center gap-1.5 vs-btn-secondary px-3.5 py-1.5 text-xs font-medium cursor-pointer"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+                    {t.orQuickEnhanceBtn}
+                  </button>
+                )}
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {voices.map((v) => {
+                const convertible = v.has_pth || mockAi;
+                const selected = convertible && v.id === selectedVoiceId;
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    disabled={!convertible}
+                    title={convertible ? undefined : t.voiceNeedsPthHint}
+                    onClick={() => onSelectVoice(v)}
+                    className="text-left p-4 rounded-xl transition-all active:scale-[0.98] disabled:opacity-60 disabled:cursor-not-allowed"
+                    style={{
+                      backgroundColor: selected
+                        ? "color-mix(in srgb, var(--accent) 12%, var(--surface-soft))"
+                        : "var(--surface-soft)",
+                      border: `1.5px solid ${selected ? "var(--accent)" : "var(--border-hairline)"}`,
+                    }}
+                  >
+                    <div className="flex items-center gap-3">
+                      <span
+                        className="w-3.5 h-3.5 rounded-full shrink-0"
+                        style={{ backgroundColor: v.color }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-sm truncate">{v.name}</div>
+                        <div className="text-xs tabular-nums" style={{ color: "var(--ink-muted)" }}>
+                          {v.vocal_type.replace("_", " ")} · {Math.round(v.baseline_f0_hz)} Hz
+                          {!convertible ? ` · ${t.noPthLabel}` : ""}
+                        </div>
                       </div>
                     </div>
-                  </div>
-                </button>
-              );
-            })}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
       </section>
@@ -234,7 +273,7 @@ export function SoloPanel({
         <button
           type="button"
           onClick={onRenderSolo}
-          disabled={busy || !selectedVoiceId}
+          disabled={busy || !selectedConvertible}
           className="w-full vs-btn-primary py-3.5 px-6 text-sm flex items-center justify-center gap-2"
         >
           <Wand2 className="w-4 h-4" />

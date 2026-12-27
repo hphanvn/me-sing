@@ -11,6 +11,10 @@ from typing import Any
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse
 
+from backend.api._enhance_helper import (
+    execute_project_enhance_render,
+    validate_enhance_key_override,
+)
 from backend.api.projects import row_to_render, row_to_segment
 from backend.audio import (
     VoiceModelSpec,
@@ -29,6 +33,7 @@ from backend.db import (
 )
 from backend.schemas import (
     DuetRenderRequest,
+    EnhanceProjectRenderRequest,
     JobOut,
     MergeSegmentsRequest,
     RemixRequest,
@@ -217,6 +222,12 @@ async def start_solo_render(project_id: str, payload: SoloRenderRequest) -> JobO
     voice = await fetch_one("SELECT * FROM voices WHERE id = ?", (payload.voice_id,))
     if voice is None:
         raise HTTPException(status_code=404, detail="Selected voice profile not found.")
+    pth_raw = str(voice.get("pth_path") or "")
+    if not get_settings().mock_ai and (not pth_raw or not Path(pth_raw).is_file()):
+        raise HTTPException(
+            status_code=400,
+            detail="This voice profile has a recorded sample only. Upload an RVC v2 .pth file for Solo conversion, or use the Enhance tab.",
+        )
 
     async def _job(reporter: JobReporter) -> dict[str, Any]:
         settings = get_settings()
@@ -302,9 +313,27 @@ async def start_duet_render(project_id: str, payload: DuetRenderRequest) -> JobO
     segments = [row_to_segment(r) for r in seg_rows]
 
     voice_rows = await fetch_all("SELECT * FROM voices")
+    assigned_voice_ids = {
+        a.voice_id
+        for s in segments
+        if s.mode in ("single", "duet")
+        for a in s.voices
+    }
+    if not get_settings().mock_ai:
+        for v in voice_rows:
+            if v["id"] in assigned_voice_ids:
+                pth_raw = str(v.get("pth_path") or "")
+                if not pth_raw or not Path(pth_raw).is_file():
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"Voice profile '{v['name']}' has a recorded sample only. "
+                            "Upload an RVC v2 .pth file for Duet conversion."
+                        ),
+                    )
     voice_lookup = {
         v["id"]: (
-            Path(v["pth_path"]),
+            Path(v["pth_path"]) if v.get("pth_path") else Path(),
             Path(v["index_path"]) if v.get("index_path") else None,
             float(v["default_rms_mix_rate"]),
         )
@@ -374,6 +403,33 @@ async def start_duet_render(project_id: str, payload: DuetRenderRequest) -> JobO
     )
 
 
+async def _require_enhanceable_project(project_id: str) -> dict[str, Any]:
+    row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    if row is None:
+        raise HTTPException(status_code=404, detail="Project not found.")
+    if row["status"] in ("pending", "processing"):
+        raise HTTPException(status_code=409, detail="Project is still processing.")
+    source_raw = row.get("source_path")
+    if not source_raw or not Path(str(source_raw)).is_file():
+        raise HTTPException(status_code=404, detail="Project source audio file is missing on disk.")
+    return row
+
+
+@router.post("/render/enhance", response_model=JobOut, status_code=202)
+async def start_enhance_render(project_id: str, payload: EnhanceProjectRenderRequest) -> JobOut:
+    """Enhance the existing singer's voice in a project recording without any voice profile."""
+    proj = await _require_enhanceable_project(project_id)
+    validate_enhance_key_override(payload.key_override)
+
+    return await get_job_runner().submit(
+        project_id=project_id,
+        job_type="render_enhance",
+        coro_factory=lambda rep: execute_project_enhance_render(proj, payload, rep),
+        initial_message="Queued studio enhancement of existing vocal",
+        require_gpu_lock=True,
+    )
+
+
 @router.post("/remix", response_model=JobOut, status_code=202)
 async def fast_remix_render(project_id: str, payload: RemixRequest) -> JobOut:
     """Re-run only the studio FX & mixer stage (<3s) using the cached converted vocal."""
@@ -384,6 +440,11 @@ async def fast_remix_render(project_id: str, payload: RemixRequest) -> JobOut:
     )
     if source_render is None:
         raise HTTPException(status_code=404, detail="Source render not found.")
+    if source_render["mode"] == "enhance":
+        raise HTTPException(
+            status_code=400,
+            detail="Use the Enhance tab to adjust vocal style, pitch, or reverb on enhanced recordings.",
+        )
     vocal_cache_path = Path(source_render["vocal_cache_path"])
     if not vocal_cache_path.exists():
         raise HTTPException(status_code=409, detail="Cached vocal stem is missing; re-render first.")

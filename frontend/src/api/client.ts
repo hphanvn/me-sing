@@ -1,4 +1,6 @@
 import type {
+  EnhanceInputType,
+  ExportFormat,
   HealthInfo,
   JobStatus,
   KaraokeJobSubmitResponse,
@@ -6,10 +8,13 @@ import type {
   MixSettings,
   ProjectDetail,
   ProjectSummary,
+  ScaleMode,
   Segment,
   SegmentMode,
   SegmentVoiceAssignment,
+  VocalStyle,
   VoiceProfile,
+  VoiceSampleAnalysis,
 } from "../types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -38,6 +43,15 @@ export const api = {
   createVoice: (formData: FormData) =>
     request<VoiceProfile>("/api/voices", { method: "POST", body: formData }),
 
+  analyzeVoiceSample: (sampleFile: File | Blob, filename = "sample.wav") => {
+    const fd = new FormData();
+    fd.append("sample_file", sampleFile, filename);
+    return request<VoiceSampleAnalysis>("/api/voices/analyze-sample", {
+      method: "POST",
+      body: fd,
+    });
+  },
+
   updateVoice: (id: string, data: Partial<VoiceProfile>) =>
     request<VoiceProfile>(`/api/voices/${id}`, {
       method: "PATCH",
@@ -50,23 +64,51 @@ export const api = {
 
   listProjects: () => request<ProjectSummary[]>("/api/projects"),
 
-  uploadProject: (file: File, name?: string) => {
+  uploadProject: (
+    file: File,
+    opts?: {
+      name?: string;
+      autoEnhance?: boolean;
+      vocalStyle?: VocalStyle;
+      inputType?: EnhanceInputType;
+    }
+  ) => {
     const fd = new FormData();
     fd.append("file", file);
-    if (name && name.trim()) fd.append("name", name.trim());
+    if (opts?.name && opts.name.trim()) fd.append("name", opts.name.trim());
+    if (opts?.autoEnhance) {
+      fd.append("auto_enhance", "true");
+      if (opts.vocalStyle) fd.append("vocal_style", opts.vocalStyle);
+      if (opts.inputType) fd.append("input_type", opts.inputType);
+    }
     return request<{ project: ProjectSummary; job: JobStatus }>("/api/projects", {
       method: "POST",
       body: fd,
     });
   },
 
-  importYoutubeProject: (url: string, name?: string) =>
+  importYoutubeProject: (
+    url: string,
+    opts?: {
+      name?: string;
+      autoEnhance?: boolean;
+      vocalStyle?: VocalStyle;
+      inputType?: EnhanceInputType;
+    }
+  ) =>
     request<{ project: ProjectSummary; job: JobStatus }>("/api/projects/youtube", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         url: url.trim(),
-        ...(name && name.trim() ? { name: name.trim() } : {}),
+        ...(opts?.name && opts.name.trim() ? { name: opts.name.trim() } : {}),
+        ...(opts?.autoEnhance
+          ? {
+              auto_enhance: true,
+              vocal_style: opts.vocalStyle ?? "natural",
+              input_type: opts.inputType ?? "auto",
+            }
+          : {}),
       }),
     }),
 
@@ -136,6 +178,27 @@ export const api = {
     payload: { mix: MixSettings; label?: string }
   ) =>
     request<JobStatus>(`/api/projects/${projectId}/render/duet`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+
+  renderEnhance: (
+    projectId: string,
+    payload: {
+      input_type: EnhanceInputType;
+      vocal_style: VocalStyle;
+      correction_strength: number;
+      reverb_amount: number;
+      vocal_gain_db: number;
+      background_cleanup_strength: number;
+      key_override?: string | null;
+      scale_override?: ScaleMode | null;
+      export_format: ExportFormat;
+      label?: string;
+    }
+  ) =>
+    request<JobStatus>(`/api/projects/${projectId}/render/enhance`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),

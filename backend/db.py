@@ -28,6 +28,8 @@ CREATE TABLE IF NOT EXISTS voices (
     default_index_rate REAL NOT NULL DEFAULT 0.65,
     default_protect REAL NOT NULL DEFAULT 0.33,
     default_rms_mix_rate REAL NOT NULL DEFAULT 0.25,
+    sample_path TEXT,
+    sample_duration_sec REAL,
     created_at TEXT NOT NULL
 );
 
@@ -141,6 +143,12 @@ async def get_db() -> AsyncIterator[aiosqlite.Connection]:
 async def init_db() -> None:
     async with get_db() as db:
         await db.executescript(SCHEMA_SQL)
+        cursor = await db.execute("PRAGMA table_info(voices)")
+        existing_cols = {str(row["name"]) for row in await cursor.fetchall()}
+        if "sample_path" not in existing_cols:
+            await db.execute("ALTER TABLE voices ADD COLUMN sample_path TEXT")
+        if "sample_duration_sec" not in existing_cols:
+            await db.execute("ALTER TABLE voices ADD COLUMN sample_duration_sec REAL")
         await db.commit()
 
 

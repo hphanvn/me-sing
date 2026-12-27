@@ -8,13 +8,14 @@ from pydantic import BaseModel, Field, field_validator
 
 VocalType = Literal["male_low", "male_high", "female_low", "female_high"]
 SegmentMode = Literal["single", "duet", "original", "mute"]
-RenderMode = Literal["solo", "duet"]
+RenderMode = Literal["solo", "duet", "enhance"]
 ExportFormat = Literal["mp3", "wav"]
 JobType = Literal[
     "separate",
     "import_youtube",
     "render_solo",
     "render_duet",
+    "render_enhance",
     "remix",
     "karaoke_enhance",
     "enhance_file",
@@ -47,6 +48,14 @@ DEFAULT_BASELINE_F0: dict[VocalType, float] = {
 }
 
 
+class VoiceSampleAnalysisOut(BaseModel):
+    baseline_f0_hz: float
+    vocal_type: VocalType
+    duration_sec: float
+    voiced_ratio: float
+    f0_backend: str
+
+
 class VoiceOut(BaseModel):
     id: str
     name: str
@@ -55,6 +64,9 @@ class VoiceOut(BaseModel):
     baseline_f0_hz: float
     has_pth: bool
     has_index: bool
+    has_sample: bool = False
+    sample_audio_url: str | None = None
+    sample_duration_sec: float | None = None
     default_index_rate: float
     default_protect: float
     default_rms_mix_rate: float
@@ -180,9 +192,25 @@ class ProjectDetailOut(ProjectOut):
     renders: list[RenderOut] = Field(default_factory=list)
 
 
+class EnhanceProjectRenderRequest(BaseModel):
+    input_type: EnhanceInputType = "auto"
+    vocal_style: VocalStyle = "natural"
+    correction_strength: float = Field(default=0.70, ge=0.0, le=1.0)
+    reverb_amount: float = Field(default=0.25, ge=0.0, le=1.0)
+    vocal_gain_db: float = Field(default=0.0, ge=-6.0, le=6.0)
+    background_cleanup_strength: float = Field(default=0.50, ge=0.0, le=1.0)
+    key_override: str | None = None
+    scale_override: ScaleMode | None = None
+    export_format: ExportFormat = "mp3"
+    label: str | None = Field(default=None, max_length=100)
+
+
 class YouTubeImportRequest(BaseModel):
     url: str = Field(min_length=8, max_length=500)
     name: str | None = Field(default=None, max_length=100)
+    auto_enhance: bool = False
+    vocal_style: VocalStyle = "natural"
+    input_type: EnhanceInputType = "auto"
 
 
 class JobOut(BaseModel):

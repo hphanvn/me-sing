@@ -9,14 +9,22 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Any
 
+import numpy as np
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
+from backend.api._enhance_helper import (
+    STYLE_PRESET_DEFAULTS,
+    execute_project_enhance_render,
+)
 from backend.audio import (
+    StemResult,
     analyze_vocals,
     download_youtube_audio,
     get_audio_engine,
+    load_audio_stereo_f32,
     run_stem_separation,
+    save_wav_f32,
     sha256_file,
     validate_youtube_url,
 )
@@ -29,14 +37,18 @@ from backend.db import (
     utc_now_iso,
 )
 from backend.schemas import (
+    EnhanceInputType,
+    EnhanceProjectRenderRequest,
     JobOut,
     ProjectDetailOut,
     ProjectOut,
     RenderOut,
     SegmentOut,
     SegmentVoiceAssignment,
+    VocalStyle,
     YouTubeImportRequest,
 )
+from backend.services import detect_recording_mode
 from backend.workers import JobReporter, get_job_runner
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -111,24 +123,84 @@ async def _run_project_ingest_job(
     source_path: Path,
     stems_dir: Path,
     reporter: JobReporter,
+    *,
+    auto_enhance: bool = False,
+    vocal_style: VocalStyle = "natural",
+    input_type: EnhanceInputType = "auto",
 ) -> dict[str, Any]:
     await execute_write(
         "UPDATE projects SET status = ?, error_message = NULL WHERE id = ?",
         ("processing", project_id),
     )
+    stems_ready = False
     try:
         engine = get_audio_engine()
         settings = get_settings()
 
-        stem_result = await run_stem_separation(
-            source_path=source_path,
-            stems_dir=stems_dir,
-            engine=engine,
-            progress_cb=reporter.update,
-            sample_rate=settings.sample_rate,
-        )
+        effective_input_type: EnhanceInputType = input_type
+        skip_sep = False
+        probe_audio: np.ndarray | None = None
+        probe_sr = settings.sample_rate
+        if auto_enhance:
+            if input_type == "vocal_only":
+                skip_sep = True
+            elif input_type == "auto":
+                probe_audio, probe_sr = await asyncio.to_thread(
+                    load_audio_stereo_f32, source_path, settings.sample_rate
+                )
+                effective_input_type = await asyncio.to_thread(
+                    detect_recording_mode, probe_audio, probe_sr
+                )
+                skip_sep = effective_input_type == "vocal_only"
 
-        await reporter.update("analyzing", 0.80, "Estimating pitch & detecting singing phrases...")
+        async def _sep_progress(stage: str, progress: float, message: str) -> None:
+            scaled = progress * 0.40 if auto_enhance else progress
+            await reporter.update(stage, scaled, message)
+
+        if skip_sep:
+            if probe_audio is None:
+                probe_audio, probe_sr = await asyncio.to_thread(
+                    load_audio_stereo_f32, source_path, settings.sample_rate
+                )
+            audio_arr = probe_audio
+            total_samples = int(audio_arr.shape[0])
+            vocals_raw_path = stems_dir / "vocals_raw.wav"
+            vocals_dry_path = stems_dir / "vocals_dry.wav"
+            instrumental_path = stems_dir / "instrumental.wav"
+            marker_path = stems_dir / ".vocal_only_ingest"
+
+            def _write_vocal_only_stems() -> None:
+                stems_dir.mkdir(parents=True, exist_ok=True)
+                zeros = np.zeros_like(audio_arr, dtype=np.float32)
+                save_wav_f32(vocals_raw_path, audio_arr, probe_sr)
+                save_wav_f32(vocals_dry_path, audio_arr, probe_sr)
+                save_wav_f32(instrumental_path, zeros, probe_sr)
+                marker_path.write_text("vocal_only\n", encoding="utf-8")
+
+            await asyncio.to_thread(_write_vocal_only_stems)
+            stem_result = StemResult(
+                vocals_raw_path=vocals_raw_path,
+                vocals_dry_path=vocals_dry_path,
+                instrumental_path=instrumental_path,
+                duration_sec=total_samples / float(probe_sr) if probe_sr else 0.0,
+                sample_rate=probe_sr,
+                total_samples=total_samples,
+            )
+        else:
+            (stems_dir / ".vocal_only_ingest").unlink(missing_ok=True)
+            stem_result = await run_stem_separation(
+                source_path=source_path,
+                stems_dir=stems_dir,
+                engine=engine,
+                progress_cb=_sep_progress,
+                sample_rate=settings.sample_rate,
+            )
+
+        await reporter.update(
+            "analyzing",
+            0.43 if auto_enhance else 0.80,
+            "Estimating pitch & detecting singing phrases...",
+        )
         analysis = await asyncio.to_thread(
             analyze_vocals,
             stem_result.vocals_dry_path,
@@ -171,33 +243,54 @@ async def _run_project_ingest_job(
                 project_id,
             ),
         )
-        return {
+        stems_ready = True
+        result_payload: dict[str, Any] = {
             "project_id": project_id,
             "duration_sec": stem_result.duration_sec,
             "median_f0_hz": analysis.median_f0_hz,
             "segment_count": len(seg_dicts),
         }
+        if auto_enhance:
+            proj_row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+            assert proj_row is not None
+            corr, rev = STYLE_PRESET_DEFAULTS[vocal_style]
+            enhance_req = EnhanceProjectRenderRequest(
+                input_type=effective_input_type,
+                vocal_style=vocal_style,
+                correction_strength=corr,
+                reverb_amount=rev,
+            )
+            enhance_res = await execute_project_enhance_render(
+                proj_row,
+                enhance_req,
+                reporter,
+                progress_offset=0.45,
+                progress_scale=0.55,
+            )
+            result_payload["render"] = enhance_res["render"]
+        return result_payload
     except Exception as exc:
-        await execute_write(
-            "UPDATE projects SET status = 'error', error_message = ? WHERE id = ?",
-            (str(exc), project_id),
-        )
+        if not stems_ready:
+            await execute_write(
+                "UPDATE projects SET status = 'error', error_message = ? WHERE id = ?",
+                (str(exc), project_id),
+            )
         raise
 
 
 async def _copy_cached_stems_if_present(source_hash: str, stems_dir: Path) -> None:
     """Reuse already-separated stems if the exact same audio SHA-256 was processed previously."""
-    existing_same = await fetch_one(
-        "SELECT * FROM projects WHERE source_hash = ? AND status = 'ready' LIMIT 1",
+    rows = await fetch_all(
+        "SELECT * FROM projects WHERE source_hash = ? AND status = 'ready' ORDER BY created_at DESC",
         (source_hash,),
     )
-    if (
-        existing_same
-        and existing_same.get("vocals_dry_path")
-        and existing_same.get("instrumental_path")
-    ):
+    for existing_same in rows:
+        if not existing_same.get("vocals_dry_path") or not existing_same.get("instrumental_path"):
+            continue
         prev_dry = Path(existing_same["vocals_dry_path"])
         prev_inst = Path(existing_same["instrumental_path"])
+        if (prev_dry.parent / ".vocal_only_ingest").exists():
+            continue
         if prev_dry.exists() and prev_inst.exists():
             shutil.copy2(prev_dry, stems_dir / "vocals_dry.wav")
             shutil.copy2(prev_inst, stems_dir / "instrumental.wav")
@@ -208,6 +301,7 @@ async def _copy_cached_stems_if_present(source_hash: str, stems_dir: Path) -> No
             )
             if prev_raw and prev_raw.exists():
                 shutil.copy2(prev_raw, stems_dir / "vocals_raw.wav")
+            return
 
 
 async def _run_youtube_ingest_job(
@@ -217,6 +311,10 @@ async def _run_youtube_ingest_job(
     project_dir: Path,
     stems_dir: Path,
     reporter: JobReporter,
+    *,
+    auto_enhance: bool = False,
+    vocal_style: VocalStyle = "natural",
+    input_type: EnhanceInputType = "auto",
 ) -> dict[str, Any]:
     await execute_write(
         "UPDATE projects SET status = 'processing', error_message = NULL WHERE id = ?",
@@ -227,7 +325,8 @@ async def _run_youtube_ingest_job(
         dl = await asyncio.to_thread(download_youtube_audio, canonical_url, project_dir)
 
         source_hash = await asyncio.to_thread(sha256_file, dl.audio_path)
-        await _copy_cached_stems_if_present(source_hash, stems_dir)
+        if not (auto_enhance and input_type == "vocal_only"):
+            await _copy_cached_stems_if_present(source_hash, stems_dir)
 
         final_name = (custom_name.strip()[:100] if custom_name and custom_name.strip() else dl.title)
         await execute_write(
@@ -251,7 +350,15 @@ async def _run_youtube_ingest_job(
         )
         raise
 
-    return await _run_project_ingest_job(project_id, dl.audio_path, stems_dir, reporter)
+    return await _run_project_ingest_job(
+        project_id,
+        dl.audio_path,
+        stems_dir,
+        reporter,
+        auto_enhance=auto_enhance,
+        vocal_style=vocal_style,
+        input_type=input_type,
+    )
 
 
 @router.get("", response_model=list[ProjectOut])
@@ -272,6 +379,9 @@ async def list_projects() -> list[ProjectOut]:
 async def upload_project(
     file: Annotated[UploadFile, File()],
     name: Annotated[str | None, Form()] = None,
+    auto_enhance: Annotated[bool, Form()] = False,
+    vocal_style: Annotated[VocalStyle, Form()] = "natural",
+    input_type: Annotated[EnhanceInputType, Form()] = "auto",
 ) -> dict[str, Any]:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Audio filename is required.")
@@ -294,7 +404,8 @@ async def upload_project(
         shutil.copyfileobj(file.file, out)
 
     source_hash = sha256_file(source_path)
-    await _copy_cached_stems_if_present(source_hash, stems_dir)
+    if not (auto_enhance and input_type == "vocal_only"):
+        await _copy_cached_stems_if_present(source_hash, stems_dir)
 
     display_name = (name or Path(file.filename).stem).strip()[:100] or "Untitled Song"
     now = utc_now_iso()
@@ -320,8 +431,20 @@ async def upload_project(
     job: JobOut = await runner.submit(
         project_id=project_id,
         job_type="separate",
-        coro_factory=lambda rep: _run_project_ingest_job(project_id, source_path, stems_dir, rep),
-        initial_message="Queued for stem separation & vocal analysis",
+        coro_factory=lambda rep: _run_project_ingest_job(
+            project_id,
+            source_path,
+            stems_dir,
+            rep,
+            auto_enhance=auto_enhance,
+            vocal_style=vocal_style,
+            input_type=input_type,
+        ),
+        initial_message=(
+            "Queued for stem separation & quick vocal enhancement"
+            if auto_enhance
+            else "Queued for stem separation & vocal analysis"
+        ),
         require_gpu_lock=True,
     )
     row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
@@ -383,8 +506,15 @@ async def import_youtube_project(payload: YouTubeImportRequest) -> dict[str, Any
             project_dir,
             stems_dir,
             rep,
+            auto_enhance=payload.auto_enhance,
+            vocal_style=payload.vocal_style,
+            input_type=payload.input_type,
         ),
-        initial_message="Queued for YouTube audio download",
+        initial_message=(
+            "Queued for YouTube download & quick vocal enhancement"
+            if payload.auto_enhance
+            else "Queued for YouTube audio download"
+        ),
         require_gpu_lock=True,
     )
     row = await fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))

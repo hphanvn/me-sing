@@ -10,6 +10,7 @@ interface SegmentInspectorProps {
     voices?: SegmentVoiceAssignment[];
     stereo_spread?: number;
   }) => void;
+  mockAi?: boolean;
   t: Record<string, string>;
 }
 
@@ -24,29 +25,33 @@ export function SegmentInspector({
   segment,
   voices,
   onChange,
+  mockAi = false,
   t,
 }: SegmentInspectorProps) {
+  const convertibleVoices = voices.filter((v) => v.has_pth || mockAi);
+
   const handleModeChange = (mode: SegmentMode) => {
     if (mode === "original" || mode === "mute") {
       onChange({ mode, voices: [] });
       return;
     }
     if (mode === "single") {
-      const first = segment.voices[0] ?? (voices[0]
+      const fallback = convertibleVoices[0];
+      const first = segment.voices[0] ?? (fallback
         ? {
-            voice_id: voices[0].id,
-            pitch_shift: suggestPitchShift(segment.median_f0_hz, voices[0].baseline_f0_hz),
-            index_rate: voices[0].default_index_rate,
-            protect: voices[0].default_protect,
+            voice_id: fallback.id,
+            pitch_shift: suggestPitchShift(segment.median_f0_hz, fallback.baseline_f0_hz),
+            index_rate: fallback.default_index_rate,
+            protect: fallback.default_protect,
             gain_db: 0,
           }
         : null);
       onChange({ mode, voices: first ? [first] : [] });
       return;
     }
-    // Duet mode: ensure at least 2 voices if available
+    // Duet mode: ensure at least 2 convertible voices if available
     const existing = [...segment.voices];
-    for (const v of voices) {
+    for (const v of convertibleVoices) {
       if (existing.length >= 2) break;
       if (!existing.some((x) => x.voice_id === v.id)) {
         existing.push({
@@ -67,7 +72,9 @@ export function SegmentInspector({
   };
 
   const addDuetVoice = () => {
-    const unused = voices.find((v) => !segment.voices.some((s) => s.voice_id === v.id)) ?? voices[0];
+    const unused =
+      convertibleVoices.find((v) => !segment.voices.some((s) => s.voice_id === v.id)) ??
+      convertibleVoices[0];
     if (!unused) return;
     const next: SegmentVoiceAssignment = {
       voice_id: unused.id,
@@ -132,7 +139,13 @@ export function SegmentInspector({
               {t.noVoices}
             </p>
           ) : (
-            segment.voices.map((assignment, idx) => {
+            <>
+              {convertibleVoices.length === 0 && (
+                <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                  {t.voiceNeedsPthHint}
+                </p>
+              )}
+              {segment.voices.map((assignment, idx) => {
               const voiceObj = voices.find((v) => v.id === assignment.voice_id);
               const suggested = suggestPitchShift(
                 segment.median_f0_hz,
@@ -162,11 +175,15 @@ export function SegmentInspector({
                         }}
                         className="vs-input px-2.5 py-1.5 text-xs font-medium flex-1"
                       >
-                        {voices.map((v) => (
-                          <option key={v.id} value={v.id}>
-                            {v.name} ({Math.round(v.baseline_f0_hz)} Hz)
-                          </option>
-                        ))}
+                        {voices.map((v) => {
+                          const convertible = v.has_pth || mockAi;
+                          return (
+                            <option key={v.id} value={v.id} disabled={!convertible}>
+                              {v.name} ({Math.round(v.baseline_f0_hz)} Hz)
+                              {!convertible ? ` · ${t.noPthLabel}` : ""}
+                            </option>
+                          );
+                        })}
                       </select>
                     </div>
 
@@ -260,7 +277,8 @@ export function SegmentInspector({
                   </div>
                 </div>
               );
-            })
+            })}
+            </>
           )}
 
           {segment.mode === "duet" && (
@@ -268,7 +286,7 @@ export function SegmentInspector({
               <button
                 type="button"
                 onClick={addDuetVoice}
-                disabled={voices.length === 0}
+                disabled={convertibleVoices.length === 0}
                 className="vs-btn-secondary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
               >
                 <Plus className="w-3.5 h-3.5" />

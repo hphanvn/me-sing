@@ -48,6 +48,10 @@ from backend.services.vocal_mixer import (
     master_normalize_and_limit,
     run_karaoke_enhancement_pipeline,
 )
+from backend.services.voice_profile import (
+    VoiceSampleAnalysis,
+    prepare_and_analyze_voice_sample,
+)
 from backend.services.youtube_service import (
     KARAOKE_SAMPLE_RATE,
     PreparedTrackFiles,
@@ -70,6 +74,7 @@ __all__ = [
     "ResolvedEnhanceMode",
     "ShifterBackendPref",
     "SingleFileEnhancementResult",
+    "VoiceSampleAnalysis",
     "analyze_backing_track",
     "analyze_vocal_pitch_histogram",
     "apply_ducked_stereo_delay",
@@ -94,6 +99,7 @@ __all__ = [
     "load_beat_stereo_f32",
     "master_normalize_and_limit",
     "normalize_key_name",
+    "prepare_and_analyze_voice_sample",
     "prepare_uploaded_track",
     "prepare_youtube_track",
     "run_karaoke_enhancement_pipeline",

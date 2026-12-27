@@ -1,6 +1,6 @@
 export type VocalType = "male_low" | "male_high" | "female_low" | "female_high";
 export type SegmentMode = "single" | "duet" | "original" | "mute";
-export type RenderMode = "solo" | "duet";
+export type RenderMode = "solo" | "duet" | "enhance";
 export type ExportFormat = "mp3" | "wav";
 export type JobStage =
   | "queued"
@@ -33,6 +33,14 @@ export const KEY_OPTIONS = [
   "B",
 ] as const;
 
+export interface VoiceSampleAnalysis {
+  baseline_f0_hz: number;
+  vocal_type: VocalType;
+  duration_sec: number;
+  voiced_ratio: number;
+  f0_backend: string;
+}
+
 export interface VoiceProfile {
   id: string;
   name: string;
@@ -41,6 +49,9 @@ export interface VoiceProfile {
   baseline_f0_hz: number;
   has_pth: boolean;
   has_index: boolean;
+  has_sample?: boolean;
+  sample_audio_url?: string | null;
+  sample_duration_sec?: number | null;
   default_index_rate: number;
   default_protect: number;
   default_rms_mix_rate: number;
@@ -126,6 +137,7 @@ export interface JobStatus {
     | "import_youtube"
     | "render_solo"
     | "render_duet"
+    | "render_enhance"
     | "remix"
     | "karaoke_enhance"
     | "enhance_file";

@@ -346,6 +346,10 @@ def run_single_file_enhancement_pipeline(
     f0_backend: F0BackendPref = "auto",
     denoise_backend: DenoiseBackendPref = "auto",
     mock_ai: bool = False,
+    export_wav_path: Path | None = None,
+    preseparated_stems: tuple[Path, Path] | None = None,
+    export_mp3: bool = True,
+    export_raw_mp3: bool = True,
     progress_cb: ProgressHook | None = None,
 ) -> SingleFileEnhancementResult:
     """Enhance a standalone recording (.m4a/.mp3/.wav/.ogg/.flac) via vocal-only or mixed-song branch."""
@@ -366,13 +370,21 @@ def run_single_file_enhancement_pipeline(
     )
 
     if resolved_mode == "mixed_with_music":
-        report("separating", 0.22, "Separating vocals and backing music stems...")
-        vocal_wav, inst_wav, sep_backend = separate_recording_stems(
-            source_48k,
-            output_dir / "stems",
-            sample_rate=sr,
-            mock_ai=mock_ai,
-        )
+        if (
+            preseparated_stems is not None
+            and preseparated_stems[0].is_file()
+            and preseparated_stems[1].is_file()
+        ):
+            vocal_wav, inst_wav = preseparated_stems
+            sep_backend = "project_cached_stems"
+        else:
+            report("separating", 0.22, "Separating vocals and backing music stems...")
+            vocal_wav, inst_wav, sep_backend = separate_recording_stems(
+                source_48k,
+                output_dir / "stems",
+                sample_rate=sr,
+                mock_ai=mock_ai,
+            )
 
         report("analyzing", 0.36, "Analyzing backing track key, scale, and tuning reference...")
         analysis = analyze_backing_track(inst_wav)
@@ -428,7 +440,11 @@ def run_single_file_enhancement_pipeline(
             sr,
             target_lufs=target_lufs,
         )
-        raw_mastered, _, _ = master_normalize_and_limit(source_stereo, sr, target_lufs=target_lufs)
+        raw_mastered = (
+            master_normalize_and_limit(source_stereo, sr, target_lufs=target_lufs)[0]
+            if export_raw_mp3
+            else None
+        )
     else:
         sep_backend = "none"
         vocal_mono_raw = np.mean(source_stereo, axis=1, dtype=np.float32)
@@ -499,15 +515,35 @@ def run_single_file_enhancement_pipeline(
             sr,
             target_lufs=target_lufs,
         )
-        raw_mastered, _, _ = master_normalize_and_limit(source_stereo, sr, target_lufs=target_lufs)
+        raw_mastered = (
+            master_normalize_and_limit(source_stereo, sr, target_lufs=target_lufs)[0]
+            if export_raw_mp3
+            else None
+        )
 
-    report("exporting", 0.90, "Exporting 320 kbps CBR MP3 master and Original A/B preview...")
-    final_mp3 = export_mp3_320k(final_mastered, sr, output_dir / "final_mix.mp3")
-    raw_mp3 = export_mp3_320k(raw_mastered, sr, output_dir / "raw_mix.mp3")
+    export_msg = (
+        "Mastering to -14 LUFS & exporting lossless 48 kHz WAV..."
+        if (export_wav_path is not None and not export_mp3)
+        else "Exporting 320 kbps CBR MP3 master and Original A/B preview..."
+    )
+    report("exporting", 0.90, export_msg)
+    final_mp3 = (
+        export_mp3_320k(final_mastered, sr, output_dir / "final_mix.mp3")
+        if export_mp3
+        else None
+    )
+    raw_mp3 = (
+        export_mp3_320k(raw_mastered, sr, output_dir / "raw_mix.mp3")
+        if (export_raw_mp3 and raw_mastered is not None)
+        else None
+    )
+    if export_wav_path is not None:
+        export_wav_path.parent.mkdir(parents=True, exist_ok=True)
+        sf.write(str(export_wav_path), final_mastered, sr, subtype="PCM_24")
 
     return SingleFileEnhancementResult(
-        final_mix_path=final_mp3,
-        raw_mix_path=raw_mp3,
+        final_mix_path=final_mp3 or export_wav_path or source_48k,
+        raw_mix_path=raw_mp3 or source_48k,
         sample_rate=sr,
         duration_sec=duration_sec,
         input_type_requested=input_type,

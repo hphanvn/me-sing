@@ -30,6 +30,7 @@ interface DuetTimelineProps {
   onSplitAtPlayhead: (playheadSec: number) => Promise<void>;
   onMergeSegments: (segmentIds: string[]) => Promise<void>;
   onRenderDuet: () => void;
+  mockAi?: boolean;
   t: Record<string, string>;
 }
 
@@ -52,6 +53,7 @@ export function DuetTimeline({
   onSplitAtPlayhead,
   onMergeSegments,
   onRenderDuet,
+  mockAi = false,
   t,
 }: DuetTimelineProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -59,22 +61,32 @@ export function DuetTimeline({
   const wsRef = useRef<WaveSurfer | null>(null);
   const regionsRef = useRef<RegionsPlugin | null>(null);
 
+  const convertibleVoices = voices.filter((v) => v.has_pth || mockAi);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [zoom, setZoom] = useState(25);
   const [selectedId, setSelectedId] = useState<string | null>(segments[0]?.id ?? null);
   const [mergeIds, setMergeIds] = useState<string[]>([]);
-  const [fillVoiceId, setFillVoiceId] = useState<string>(voices[0]?.id ?? "");
-  const [altVoiceA, setAltVoiceA] = useState<string>(voices[0]?.id ?? "");
-  const [altVoiceB, setAltVoiceB] = useState<string>(voices[1]?.id ?? voices[0]?.id ?? "");
+  const [fillVoiceId, setFillVoiceId] = useState<string>(convertibleVoices[0]?.id ?? "");
+  const [altVoiceA, setAltVoiceA] = useState<string>(convertibleVoices[0]?.id ?? "");
+  const [altVoiceB, setAltVoiceB] = useState<string>(
+    convertibleVoices[1]?.id ?? convertibleVoices[0]?.id ?? ""
+  );
 
-  // Keep voice picker defaults synced when voices load
+  // Keep voice picker defaults synced when voices or mockAi load
   useEffect(() => {
-    if (!fillVoiceId && voices[0]) setFillVoiceId(voices[0].id);
-    if (!altVoiceA && voices[0]) setAltVoiceA(voices[0].id);
-    if (!altVoiceB && voices.length > 0) setAltVoiceB(voices[1]?.id ?? voices[0].id);
-  }, [voices, fillVoiceId, altVoiceA, altVoiceB]);
+    const usable = voices.filter((v) => v.has_pth || mockAi);
+    if (usable.length === 0) {
+      if (fillVoiceId) setFillVoiceId("");
+      if (altVoiceA) setAltVoiceA("");
+      if (altVoiceB) setAltVoiceB("");
+      return;
+    }
+    if (!usable.some((v) => v.id === fillVoiceId)) setFillVoiceId(usable[0].id);
+    if (!usable.some((v) => v.id === altVoiceA)) setAltVoiceA(usable[0].id);
+    if (!usable.some((v) => v.id === altVoiceB)) setAltVoiceB((usable[1] ?? usable[0]).id);
+  }, [voices, mockAi, fillVoiceId, altVoiceA, altVoiceB]);
 
   // Keep selectedId valid
   useEffect(() => {
@@ -252,14 +264,19 @@ export function DuetTimeline({
             <select
               aria-label="Fill all voice"
               value={fillVoiceId}
+              disabled={convertibleVoices.length === 0}
               onChange={(e) => setFillVoiceId(e.target.value)}
-              className="vs-input px-2.5 py-1.5 text-xs"
+              className="vs-input px-2.5 py-1.5 text-xs disabled:opacity-50"
             >
-              {voices.map((v) => (
-                <option key={v.id} value={v.id}>
-                  {v.name}
-                </option>
-              ))}
+              {voices.map((v) => {
+                const convertible = v.has_pth || mockAi;
+                return (
+                  <option key={v.id} value={v.id} disabled={!convertible}>
+                    {v.name}
+                    {!convertible ? ` · ${t.noPthLabel}` : ""}
+                  </option>
+                );
+              })}
             </select>
             <button
               type="button"
@@ -272,7 +289,7 @@ export function DuetTimeline({
           </div>
 
           {/* Alternate A / B */}
-          {voices.length >= 2 && (
+          {convertibleVoices.length >= 2 && (
             <div className="flex items-center gap-1.5">
               <select
                 aria-label="Alternate voice A"
@@ -280,11 +297,15 @@ export function DuetTimeline({
                 onChange={(e) => setAltVoiceA(e.target.value)}
                 className="vs-input px-2 py-1.5 text-xs"
               >
-                {voices.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}
-                  </option>
-                ))}
+                {voices.map((v) => {
+                  const convertible = v.has_pth || mockAi;
+                  return (
+                    <option key={v.id} value={v.id} disabled={!convertible}>
+                      {v.name}
+                      {!convertible ? ` · ${t.noPthLabel}` : ""}
+                    </option>
+                  );
+                })}
               </select>
               <span className="text-xs" style={{ color: "var(--ink-muted)" }}>/</span>
               <select
@@ -293,16 +314,20 @@ export function DuetTimeline({
                 onChange={(e) => setAltVoiceB(e.target.value)}
                 className="vs-input px-2 py-1.5 text-xs"
               >
-                {voices.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.name}
-                  </option>
-                ))}
+                {voices.map((v) => {
+                  const convertible = v.has_pth || mockAi;
+                  return (
+                    <option key={v.id} value={v.id} disabled={!convertible}>
+                      {v.name}
+                      {!convertible ? ` · ${t.noPthLabel}` : ""}
+                    </option>
+                  );
+                })}
               </select>
               <button
                 type="button"
                 onClick={handleAlternateAB}
-                disabled={busy}
+                disabled={busy || !altVoiceA}
                 className="vs-btn-secondary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap"
               >
                 <Users className="w-3.5 h-3.5 shrink-0" />
@@ -441,6 +466,7 @@ export function DuetTimeline({
         <SegmentInspector
           segment={selectedSegment}
           voices={voices}
+          mockAi={mockAi}
           onChange={(patch) => void onPatchSegment(selectedSegment.id, patch)}
           t={t}
         />
