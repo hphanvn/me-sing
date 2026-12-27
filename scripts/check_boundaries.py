@@ -11,7 +11,7 @@ BACKEND = ROOT / "backend"
 
 # Single Front Door containers: outside code must import from `backend.<container>`,
 # never deep-importing `backend.<container>.<private_module>`.
-FRONT_DOOR_CONTAINERS = {"audio", "workers", "api"}
+FRONT_DOOR_CONTAINERS = {"audio", "workers", "api", "services"}
 
 
 def container_of(py_file: Path) -> str | None:

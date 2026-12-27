@@ -1,8 +1,9 @@
-import { Disc3, Languages, Mic2, Moon, Music, Sun } from "lucide-react";
+import { AudioWaveform, Disc3, Languages, Mic2, Moon, Music, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
 import { BrowserRouter, NavLink, Navigate, Route, Routes } from "react-router-dom";
 import type { Lang } from "./i18n";
 import { STRINGS } from "./i18n";
+import { KaraokePage } from "./pages/KaraokePage";
 import { ProjectsPage } from "./pages/ProjectsPage";
 import { StudioPage } from "./pages/StudioPage";
 import { VoicesPage } from "./pages/VoicesPage";
@@ -71,6 +72,21 @@ export function App() {
               </NavLink>
 
               <NavLink
+                to="/karaoke"
+                className={({ isActive }) =>
+                  `px-2.5 sm:px-3 py-1.5 rounded-full text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                    isActive ? "" : "opacity-75 hover:opacity-100"
+                  }`
+                }
+                style={({ isActive }) => ({
+                  backgroundColor: isActive ? "var(--surface-soft)" : "transparent",
+                })}
+              >
+                <AudioWaveform className="w-3.5 h-3.5 hidden sm:block" />
+                {t.karaoke}
+              </NavLink>
+
+              <NavLink
                 to="/voices"
                 className={({ isActive }) =>
                   `px-2.5 sm:px-3 py-1.5 rounded-full text-xs sm:text-sm font-medium inline-flex items-center gap-1.5 whitespace-nowrap transition-colors ${
@@ -112,6 +128,7 @@ export function App() {
             <Route path="/" element={<Navigate to="/projects" replace />} />
             <Route path="/projects" element={<ProjectsPage t={t} />} />
             <Route path="/projects/:projectId" element={<StudioPage t={t} />} />
+            <Route path="/karaoke" element={<KaraokePage t={t} />} />
             <Route path="/voices" element={<VoicesPage t={t} />} />
           </Routes>
         </main>

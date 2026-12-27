@@ -99,6 +99,21 @@ CREATE TABLE IF NOT EXISTS jobs (
 
 CREATE INDEX IF NOT EXISTS idx_jobs_project_created
     ON jobs(project_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS karaoke_tracks (
+    id TEXT PRIMARY KEY,
+    source_type TEXT NOT NULL,
+    source_key TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    youtube_id TEXT,
+    beat_path TEXT NOT NULL,
+    duration_sec REAL NOT NULL,
+    bpm REAL NOT NULL,
+    detected_key TEXT NOT NULL,
+    detected_scale TEXT NOT NULL,
+    tuning_offset_cents REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
 """
 
 

@@ -10,8 +10,28 @@ export type JobStage =
   | "analyzing"
   | "converting"
   | "mixing"
+  | "sync_cleanup"
+  | "pitch_correction"
+  | "studio_mix"
+  | "exporting"
   | "done"
   | "error";
+
+export type ScaleMode = "major" | "minor";
+export const KEY_OPTIONS = [
+  "C",
+  "C#",
+  "D",
+  "Eb",
+  "E",
+  "F",
+  "F#",
+  "G",
+  "Ab",
+  "A",
+  "Bb",
+  "B",
+] as const;
 
 export interface VoiceProfile {
   id: string;
@@ -98,7 +118,13 @@ export interface ProjectDetail extends ProjectSummary {
 export interface JobStatus {
   id: string;
   project_id: string;
-  job_type: "separate" | "import_youtube" | "render_solo" | "render_duet" | "remix";
+  job_type:
+    | "separate"
+    | "import_youtube"
+    | "render_solo"
+    | "render_duet"
+    | "remix"
+    | "karaoke_enhance";
   status: "queued" | "running" | "done" | "error";
   stage: JobStage;
   progress: number;
@@ -107,6 +133,55 @@ export interface JobStatus {
   error_message: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface KaraokeTrackInfo {
+  track_id: string;
+  title: string;
+  youtube_id: string | null;
+  source_type: "youtube" | "upload";
+  duration_sec: number;
+  bpm: number;
+  detected_key: string;
+  detected_scale: ScaleMode;
+  tuning_offset_cents: number;
+  beat_preview_url: string;
+}
+
+export interface KaraokeMetrics {
+  duration_sec: number;
+  key_used: string;
+  scale_used: ScaleMode;
+  tuning_offset_cents: number;
+  latency_offset_ms: number;
+  correction_strength: number;
+  reverb_amount: number;
+  vocal_gain_db: number;
+  auto_vocal_gain_db: number;
+  integrated_lufs: number;
+  true_peak_dbfs: number;
+  notes_detected: number;
+  notes_corrected: number;
+  notes_deadband_skipped: number;
+  mean_abs_shift_cents: number;
+  max_abs_shift_cents: number;
+  f0_backend: string;
+  shifter_backend: string;
+  denoise_backend: string;
+  fx_backend: string;
+}
+
+export interface KaraokeJobResult {
+  track_id: string;
+  title: string;
+  raw_audio_url: string;
+  enhanced_audio_url: string;
+  download_url: string;
+  metrics: KaraokeMetrics;
+}
+
+export interface KaraokeJobSubmitResponse extends JobStatus {
+  job_id: string;
 }
 
 export interface HealthInfo {

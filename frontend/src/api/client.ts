@@ -1,6 +1,8 @@
 import type {
   HealthInfo,
   JobStatus,
+  KaraokeJobSubmitResponse,
+  KaraokeTrackInfo,
   MixSettings,
   ProjectDetail,
   ProjectSummary,
@@ -153,6 +155,30 @@ export const api = {
     request<void>(`/api/projects/${projectId}/renders/${renderId}`, {
       method: "DELETE",
     }),
+
+  prepareKaraokeTrack: (opts: { youtubeUrl?: string; file?: File }) => {
+    if (opts.file) {
+      const fd = new FormData();
+      fd.append("file", opts.file);
+      return request<KaraokeTrackInfo>("/api/tracks/prepare", {
+        method: "POST",
+        body: fd,
+      });
+    }
+    return request<KaraokeTrackInfo>("/api/tracks/prepare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ youtube_url: (opts.youtubeUrl ?? "").trim() }),
+    });
+  },
+
+  processKaraokeJob: (formData: FormData) =>
+    request<KaraokeJobSubmitResponse>("/api/jobs/process", {
+      method: "POST",
+      body: formData,
+    }),
+
+  getJobStatus: (jobId: string) => request<JobStatus>(`/api/jobs/${jobId}`),
 };
 
 export function subscribeToJob(

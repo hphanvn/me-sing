@@ -1,0 +1,73 @@
+"""Single Front Door exports for Karaoke Studio DSP services."""
+
+from backend.services.music_analysis import (
+    PITCH_CLASSES,
+    MusicAnalysisResult,
+    analyze_backing_track,
+    build_scale_pitch_classes,
+    normalize_key_name,
+)
+from backend.services.pitch_correction import (
+    F0BackendPref,
+    NoteCorrectionInfo,
+    PitchCorrectionResult,
+    ShifterBackendPref,
+    compute_note_shift_cents,
+    correct_vocal_pitch,
+    extract_f0_10ms,
+    segment_voiced_notes,
+)
+from backend.services.vocal_mixer import (
+    DenoiseBackendPref,
+    KaraokePipelineResult,
+    apply_dynamic_mid_ducking,
+    apply_studio_vocal_chain,
+    attenuate_breaths,
+    auto_match_vocal_gain,
+    cleanup_vocal_noise,
+    export_mp3_320k,
+    load_and_align_vocal,
+    load_beat_stereo_f32,
+    master_normalize_and_limit,
+    run_karaoke_enhancement_pipeline,
+)
+from backend.services.youtube_service import (
+    KARAOKE_SAMPLE_RATE,
+    PreparedTrackFiles,
+    convert_to_beat_wav_48k24,
+    prepare_uploaded_track,
+    prepare_youtube_track,
+)
+
+__all__ = [
+    "KARAOKE_SAMPLE_RATE",
+    "PITCH_CLASSES",
+    "DenoiseBackendPref",
+    "F0BackendPref",
+    "KaraokePipelineResult",
+    "MusicAnalysisResult",
+    "NoteCorrectionInfo",
+    "PitchCorrectionResult",
+    "PreparedTrackFiles",
+    "ShifterBackendPref",
+    "analyze_backing_track",
+    "apply_dynamic_mid_ducking",
+    "apply_studio_vocal_chain",
+    "attenuate_breaths",
+    "auto_match_vocal_gain",
+    "build_scale_pitch_classes",
+    "cleanup_vocal_noise",
+    "compute_note_shift_cents",
+    "convert_to_beat_wav_48k24",
+    "correct_vocal_pitch",
+    "export_mp3_320k",
+    "extract_f0_10ms",
+    "load_and_align_vocal",
+    "load_beat_stereo_f32",
+    "master_normalize_and_limit",
+    "normalize_key_name",
+    "prepare_uploaded_track",
+    "prepare_youtube_track",
+    "run_karaoke_enhancement_pipeline",
+    "segment_voiced_notes",
+]

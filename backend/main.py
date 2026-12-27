@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.api import jobs_router, projects_router, studio_router, voices_router
+from backend.api import jobs_router, karaoke_router, projects_router, studio_router, voices_router
 from backend.audio import audio_runtime_capabilities
 from backend.config import get_settings
 from backend.db import init_db
@@ -45,6 +45,7 @@ def create_app() -> FastAPI:
     app.include_router(voices_router)
     app.include_router(projects_router)
     app.include_router(studio_router)
+    app.include_router(karaoke_router)
     app.include_router(jobs_router)
 
     @app.get("/api/health")

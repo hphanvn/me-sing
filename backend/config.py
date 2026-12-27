@@ -32,6 +32,18 @@ class Settings(BaseSettings):
     # so stems, solo conversions, and duet phrase buffers align sample-for-sample.
     sample_rate: int = 44100
 
+    # INVARIANT: Karaoke Studio (recording + transparent pitch correction + studio mix)
+    # runs exclusively at 48,000 Hz to match browser AudioWorklet capture and avoid resampling
+    # loss; keep strictly isolated from the 44,100 Hz RVC Solo/Duet pipeline above.
+    karaoke_sample_rate: int = 48000
+    pitch_shifter_backend: Literal["rubberband", "parselmouth", "auto"] = "rubberband"
+    f0_backend: Literal["auto", "torchfcpe", "pyin"] = "auto"
+    denoise_backend: Literal["auto", "deepfilternet", "noisereduce", "spectral_gate"] = "auto"
+    karaoke_default_correction_strength: float = 0.70
+    karaoke_deadband_cents: float = 18.0
+    karaoke_max_shift_cents: float = 180.0
+    karaoke_target_lufs: float = -14.0
+
     @property
     def voices_dir(self) -> Path:
         return self.data_dir / "voices"
@@ -45,6 +57,14 @@ class Settings(BaseSettings):
         return self.data_dir / "models"
 
     @property
+    def karaoke_tracks_dir(self) -> Path:
+        return self.data_dir / "karaoke_tracks"
+
+    @property
+    def karaoke_jobs_dir(self) -> Path:
+        return self.data_dir / "karaoke_jobs"
+
+    @property
     def db_path(self) -> Path:
         return self.data_dir / "vocalstudio.db"
 
@@ -53,6 +73,8 @@ class Settings(BaseSettings):
         self.voices_dir.mkdir(parents=True, exist_ok=True)
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.karaoke_tracks_dir.mkdir(parents=True, exist_ok=True)
+        self.karaoke_jobs_dir.mkdir(parents=True, exist_ok=True)
 
 
 _settings: Settings | None = None

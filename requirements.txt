@@ -12,6 +12,8 @@ scipy>=1.13.0
 soundfile>=0.12.1
 librosa>=0.10.2
 pyrubberband>=0.4.0
+pyloudnorm>=0.1.1
+noisereduce>=3.0.2
 yt-dlp>=2024.12.0
 
 # Dev & testing
@@ -26,5 +28,12 @@ ruff>=0.7.0
 # torch                 # BSD-3-Clause
 # faiss-cpu             # MIT
 
-# Optional GPLv3 Studio FX backend (user opt-in; built-in NumPy/SciPy FX chain runs by default):
-# pedalboard>=0.9.16    # GPLv3 — note: combining Apache-2.0 code with GPLv3 makes the combined distribution GPLv3
+# Optional Karaoke DSP backends (auto-detected with permissive fallbacks):
+# torchfcpe             # MIT — preferred F0 tracker (fallback: librosa.pyin)
+# deepfilternet         # MIT/Apache-2.0 — preferred lightweight noise cleanup (fallback: noisereduce)
+# essentia              # AGPLv3 — optional key extractor (fallback: Krumhansl-Schmuckler chroma)
+
+# Optional GPLv3 Studio FX & Pitch Shift backends (user opt-in; built-in permissive backends run by default):
+# pedalboard>=0.9.16    # GPLv3 — Spotify C++ DSP vocal FX & limiter (combining Apache-2.0 with GPLv3 makes combined distribution GPLv3)
+# praat-parselmouth>=0.4.4  # GPLv3 — TD-PSOLA formant-preserving pitch shifter alternative to Rubber Band R3
+

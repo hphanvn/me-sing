@@ -10,7 +10,14 @@ VocalType = Literal["male_low", "male_high", "female_low", "female_high"]
 SegmentMode = Literal["single", "duet", "original", "mute"]
 RenderMode = Literal["solo", "duet"]
 ExportFormat = Literal["mp3", "wav"]
-JobType = Literal["separate", "import_youtube", "render_solo", "render_duet", "remix"]
+JobType = Literal[
+    "separate",
+    "import_youtube",
+    "render_solo",
+    "render_duet",
+    "remix",
+    "karaoke_enhance",
+]
 JobStatus = Literal["queued", "running", "done", "error"]
 JobStage = Literal[
     "queued",
@@ -20,9 +27,14 @@ JobStage = Literal[
     "analyzing",
     "converting",
     "mixing",
+    "sync_cleanup",
+    "pitch_correction",
+    "studio_mix",
+    "exporting",
     "done",
     "error",
 ]
+ScaleMode = Literal["major", "minor"]
 
 DEFAULT_BASELINE_F0: dict[VocalType, float] = {
     "male_low": 115.0,
@@ -187,3 +199,21 @@ class JobOut(BaseModel):
     @classmethod
     def clamp_progress(cls, v: float) -> float:
         return max(0.0, min(1.0, float(v)))
+
+
+class TrackPrepareOut(BaseModel):
+    track_id: str
+    title: str
+    youtube_id: str | None = None
+    source_type: Literal["youtube", "upload"]
+    duration_sec: float
+    bpm: float
+    detected_key: str
+    detected_scale: ScaleMode
+    tuning_offset_cents: float
+    beat_preview_url: str
+
+
+class KaraokeJobSubmitOut(JobOut):
+    job_id: str
+

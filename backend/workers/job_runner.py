@@ -23,6 +23,10 @@ class JobReporter:
         self._runner = runner
         self._job_id = job_id
 
+    @property
+    def job_id(self) -> str:
+        return self._job_id
+
     async def update(
         self,
         stage: JobStage,

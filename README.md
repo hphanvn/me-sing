@@ -14,8 +14,8 @@ Personal, offline-first AI Solo & Duet singing studio powered by **BS-RoFormer /
 
 ## 1. Prerequisites
 - **Python 3.10–3.12** & **Node.js 20+**
-- **FFmpeg** (external CLI for MP3/M4A decoding & 320 kbps export)
-- **RubberBand CLI** (external CLI invoked by `pyrubberband` for master key shift)
+- **FFmpeg** (external CLI for audio conversion, MP3/M4A decoding & 320 kbps CBR export)
+- **RubberBand CLI** (external CLI v3+ recommended for R3 `-3 -F` formant-preserving pitch correction & key shift)
 
 ```bash
 # Ubuntu / Debian
@@ -23,6 +23,11 @@ sudo apt-get update && sudo apt-get install -y ffmpeg libsndfile1 rubberband-cli
 
 # macOS (Homebrew)
 brew install ffmpeg libsndfile rubberband
+
+# Windows (winget / Chocolatey)
+winget install Gyan.FFmpeg
+# Install Rubber Band CLI from https://breakfastquay.com/rubberband/ and add rubberband.exe to PATH
+# (or via Chocolatey: choco install ffmpeg)
 ```
 
 ---
@@ -90,7 +95,37 @@ make verify   # Runs boundary check, ruff lint, pytest suite, TypeScript check &
 
 ---
 
-## 6. License & Third-Party Notices
+## 6. Karaoke Studio (48 kHz Transparent Pitch Correction & Studio Mix)
+
+Open **`/karaoke`** in the web app to follow the 4-step workflow:
+1. **Choose Track:** Paste a YouTube karaoke URL or upload an MP3/WAV/M4A backing track to cache a 48 kHz 24-bit `beat.wav` and auto-detect Key, Scale, BPM, and A4 Reference Tuning Offset (`tuning_offset_cents`).
+2. **Record:** Sing along with headphones using the embedded YouTube karaoke player; captures raw 48 kHz mono PCM WAV via `AudioWorklet` with echo cancellation, noise suppression, and AGC disabled.
+3. **Sync & Settings:** Align timing (`-250` to `+250 ms` slider + optional beep calibration + 10s loop preview) and choose Subtle (50%), Natural (70%), or Polished (85%) correction strength, Reverb Send, and Vocal Volume.
+4. **Result & Export:** Poll DSP stage progress, audition instant A/B (**Raw Voice** vs **Studio Enhanced**), and download the `-14 LUFS` / `-1 dBFS` **320 kbps CBR MP3**.
+
+### Standalone CLI Audit (No UI Needed)
+```bash
+.venv/bin/python -m backend.scripts.test_pipeline \
+  --beat path/to/beat.wav \
+  --vocal path/to/vocal.wav \
+  --out-dir data/cli_audit \
+  --latency-ms 0 \
+  --strength 0.70 \
+  --shifter rubberband   # or: parselmouth | auto
+```
+Outputs `final_mix.mp3`, `raw_mix.mp3`, and `audit_report.json` with detected notes, cent shifts, backends used, LUFS, and peak dBFS.
+
+### Optional Karaoke DSP Backends
+Default permissive stack runs out of the box (`librosa.pyin`, `rubberband` R3 CLI, `noisereduce`, SciPy studio chain, `pyloudnorm`). Optionally install:
+- `pip install torchfcpe` (preferred F0 tracker; falls back to `librosa.pyin`)
+- `pip install deepfilternet` (preferred noise cleanup; falls back to `noisereduce`)
+- `pip install praat-parselmouth` (GPLv3 TD-PSOLA pitch shifter option via `PITCH_SHIFTER_BACKEND=parselmouth`)
+- `pip install pedalboard` (GPLv3 C++ DSP vocal chain & true-peak limiter)
+- `essentia` (optional key extractor; falls back to Krumhansl-Schmuckler chromagram correlation)
+
+---
+
+## 7. License & Third-Party Notices
 
 - **VocalStudio source code** is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE)).
 - **Default dependencies** in `requirements.txt` and `frontend/package.json` use permissive or dynamically linked LGPL licenses (`MIT`, `BSD-3-Clause`, `ISC`, `Apache-2.0`, `Unlicense`, `LGPL-2.1`). No third-party model weights or copyrighted audio are bundled in this repository.
