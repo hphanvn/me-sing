@@ -16,7 +16,13 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
-from backend.audio import validate_youtube_url
+from backend.audio import (
+    SilentYtdlpLogger,
+    format_youtube_download_error,
+    is_youtube_cookie_load_error,
+    validate_youtube_url,
+    ytdlp_cookiefile_copy,
+)
 
 # INVARIANT: Karaoke Studio processes tracks and recordings exclusively at 48,000 Hz
 # to align sample-for-sample with browser AudioWorklet 48 kHz capture without resampling loss.
@@ -121,7 +127,12 @@ def convert_to_beat_wav_48k24(
         return output_path
 
 
-def prepare_youtube_track(raw_url: str, tracks_root: Path) -> PreparedTrackFiles:
+def prepare_youtube_track(
+    raw_url: str,
+    tracks_root: Path,
+    *,
+    cookies_file: Path | None = None,
+) -> PreparedTrackFiles:
     """Download, convert, and cache a YouTube karaoke backing track as 48 kHz 24-bit beat.wav."""
     canonical_url, video_id = validate_youtube_url(raw_url)
     track_id = f"yt_{video_id}"
@@ -149,6 +160,7 @@ def prepare_youtube_track(raw_url: str, tracks_root: Path) -> PreparedTrackFiles
     with tempfile.TemporaryDirectory(dir=track_dir) as tmpdir:
         tmp_path = Path(tmpdir)
         out_template = str(tmp_path / "source.%(ext)s")
+
         def _reject_live(info_dict: dict[str, object], *, incomplete: bool = False) -> str | None:
             del incomplete
             if info_dict.get("is_live"):
@@ -165,12 +177,20 @@ def prepare_youtube_track(raw_url: str, tracks_root: Path) -> PreparedTrackFiles
             "retries": 2,
             "max_filesize": 200 * 1024 * 1024,
             "match_filter": _reject_live,
+            "logger": SilentYtdlpLogger(),
         }
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(canonical_url, download=True)
-        except Exception as exc:
-            raise RuntimeError(f"Failed to download YouTube audio: {exc}") from exc
+        with ytdlp_cookiefile_copy(cookies_file) as cookiefile:
+            if cookiefile:
+                ydl_opts["cookiefile"] = cookiefile
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(canonical_url, download=True)
+            except Exception as exc:
+                has_cookies = bool(cookiefile)
+                msg = format_youtube_download_error(exc, has_cookies=has_cookies)
+                if is_youtube_cookie_load_error(exc, has_cookies=has_cookies):
+                    raise RuntimeError(msg) from None
+                raise RuntimeError(msg) from exc
 
         ignored_exts = {".part", ".ytdl", ".temp"}
         candidates = sorted(

@@ -27,9 +27,14 @@ from backend.audio.separator import (
 )
 from backend.audio.stitcher import render_duet_vocal, render_solo_vocal
 from backend.audio.youtube import (
+    SilentYtdlpLogger,
     YouTubeDownloadResult,
     download_youtube_audio,
+    format_youtube_download_error,
+    is_youtube_cookie_load_error,
+    resolve_ytdlp_cookiefile,
     validate_youtube_url,
+    ytdlp_cookiefile_copy,
 )
 
 __all__ = [
@@ -39,6 +44,7 @@ __all__ = [
     "LocalGPUEngine",
     "MockEngine",
     "RVCv2Runtime",
+    "SilentYtdlpLogger",
     "StemResult",
     "VocalAnalysisResult",
     "VoiceModelSpec",
@@ -48,16 +54,20 @@ __all__ = [
     "dereverb_with_audio_separator",
     "detect_rvc_backend",
     "download_youtube_audio",
+    "format_youtube_download_error",
     "get_audio_engine",
+    "is_youtube_cookie_load_error",
     "load_audio_stereo_f32",
     "mix_and_export",
     "pad_or_trim_exact",
     "render_duet_vocal",
     "render_solo_vocal",
+    "resolve_ytdlp_cookiefile",
     "run_stem_separation",
     "save_wav_f32",
     "separate_with_audio_separator",
     "sha256_file",
     "suggest_pitch_shift",
     "validate_youtube_url",
+    "ytdlp_cookiefile_copy",
 ]

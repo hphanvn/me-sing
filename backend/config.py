@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +26,7 @@ class Settings(BaseSettings):
     dereverb_model: str = "UVR-DeEcho-DeReverb.pth"
     rvc_f0_method: str = "rmvpe"
     rvc_cli_cmd: str | None = None
+    ytdlp_cookies_file: Path | None = None
     device: Literal["auto", "cuda", "mps", "directml", "cpu"] = "auto"
     solo_chunk_seconds: float = 60.0
 
@@ -43,6 +45,16 @@ class Settings(BaseSettings):
     karaoke_deadband_cents: float = 18.0
     karaoke_max_shift_cents: float = 180.0
     karaoke_target_lufs: float = -14.0
+
+    @field_validator("ytdlp_cookies_file", mode="before")
+    @classmethod
+    def _normalize_cookies_file(cls, value: object) -> object:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        return value
 
     @property
     def voices_dir(self) -> Path:

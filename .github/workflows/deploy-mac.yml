@@ -1,0 +1,58 @@
+name: Deploy to Mac Home Server
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-me-sing-mac
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, me-sing-prod]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate persistent host config
+        run: |
+          if [ ! -f /home/henry/.config/me-sing/.env ]; then
+            echo "Missing /home/henry/.config/me-sing/.env (must define CLOUDFLARE_TUNNEL_TOKEN)." >&2
+            exit 1
+          fi
+          mkdir -p /home/henry/.config/me-sing/cookies
+
+      - name: Build and start Docker Compose stack
+        run: |
+          docker compose -p me-sing \
+            --env-file /home/henry/.config/me-sing/.env \
+            -f docker-compose.prod.yml \
+            up -d --build --remove-orphans
+
+      - name: Verify app health and tunnel container
+        run: |
+          for i in $(seq 1 45); do
+            if curl -sf http://127.0.0.1:8011/api/health >/dev/null; then
+              echo "VocalStudio healthy on 127.0.0.1:8011"
+              break
+            fi
+            if [ "$i" -eq 45 ]; then
+              echo "VocalStudio health check timed out after 45s" >&2
+              docker compose -p me-sing --env-file /home/henry/.config/me-sing/.env -f docker-compose.prod.yml logs --tail=50 app >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+          sleep 3
+          if [ "$(docker inspect -f '{{.State.Running}}' me-sing-tunnel 2>/dev/null || true)" != "true" ]; then
+            echo "Cloudflare tunnel container is not running" >&2
+            docker compose -p me-sing --env-file /home/henry/.config/me-sing/.env -f docker-compose.prod.yml logs --tail=30 cloudflared >&2 || true
+            exit 1
+          fi
+          echo "Cloudflare tunnel container is running"
